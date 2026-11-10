@@ -29,6 +29,28 @@ def test_interpret_carbon_returns_clarifying_question():
     assert data["clarifying_question"] is not None
     assert data["intent"]["confidence"] < 0.6
 
+def test_interpret_make_it_4x4_like_before_returns_clarifying_question():
+    # Missing context ("like before"): there is no earlier structure to
+    # refer to, so the interpreter must ask instead of guessing.
+    r = client.post("/api/interpret", json={"text": "make it 4x4 like before"})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["clarifying_question"] is not None
+    assert data["intent"]["confidence"] < 0.6
+    assert data["intent"]["operations"] == []
+
+def test_interpret_bare_make_it_bigger_returns_clarifying_question():
+    r = client.post("/api/interpret", json={"text": "make it bigger"})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["clarifying_question"] is not None
+    assert data["intent"]["confidence"] < 0.6
+
+def test_generate_underspecified_returns_clarifying_not_build():
+    r = client.post("/api/generate", json={"text": "same as before"})
+    assert r.status_code == 422
+    assert "clarifying_question" in r.json()["detail"]
+
 def test_generate_nacl_builds():
     r = client.post("/api/generate", json={"text": "a rocksalt crystal"})
     assert r.status_code == 200
@@ -53,6 +75,18 @@ def test_generate_anatase_assumptions_are_not_duplicated():
     assert data["assumptions"]
     assert len(data["assumptions"]) == len(set(data["assumptions"]))
     assert len(data["warnings"]) == len(set(data["warnings"]))
+
+def test_generate_reports_measured_facts():
+    # The response must carry MEASURED numbers (107 atoms after the vacancy),
+    # computed from the final structure rather than the LLM intent.
+    r = client.post("/api/generate", json={"text": "3x3x1 supercell of anatase TiO2 with one oxygen vacancy"})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["nsites"] == 107
+    assert any(
+        a.startswith("Measured final structure:") and "107 atoms" in a
+        for a in data["assumptions"]
+    )
 
 def test_nonsense_fails_cleanly():
     r = client.post("/api/generate", json={"text": "asdfghjkl nonsense"})

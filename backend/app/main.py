@@ -10,12 +10,15 @@ of that contract.
 import json
 import logging
 import os
+import queue
+import threading
+import time
 import uuid
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Callable
 
 from fastapi import FastAPI, HTTPException, Path as PathParam, Query as QueryParam
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -103,6 +106,28 @@ class GenerateRequest(ApiModel):
     seed: int | None = Field(default=None, ge=0, le=2**32 - 1)
 
 
+class RefineRequest(ApiModel):
+    """Iterative chat (Task 5): refine the current session's intent, never a new build."""
+
+    text: Text = Field(
+        description="The refinement request, e.g. 'make it 4x4x1' or 'add a sulfur vacancy'.",
+        examples=["make it 4x4x1"],
+    )
+    previous_intent: Intent = Field(
+        description="The Intent the current chat session is refining (unchanged source)."
+    )
+    seed: int | None = Field(
+        default=None,
+        ge=0,
+        le=2**32 - 1,
+        description=(
+            "Carried for session continuity only; this endpoint never builds. The "
+            "client reuses the prior build's seed (a fresh one on 'reroll') when "
+            "calling /api/build with the refined intent."
+        ),
+    )
+
+
 # --------------------------------------------------------------------------------------
 # Responses
 # --------------------------------------------------------------------------------------
@@ -127,6 +152,23 @@ class InterpretResponse(ApiModel):
     )
     clarifying_question: Question | None = Field(
         description="Set when the interpreter is unsure; the app asks this instead of building."
+    )
+
+
+class RefineResponse(ApiModel):
+    """The refined intent plus a short list of what changed (Task 5)."""
+
+    intent: Intent = Field(description="The updated intent; the source is never switched to a different material.")
+    assumptions: list[Note] = Field(description="Mirrors intent.assumptions.")
+    clarifying_question: Question | None = Field(
+        description=(
+            "Set when the refinement could not be applied (e.g. a different material "
+            "was named — start a new chat — or the request was unparseable)."
+        )
+    )
+    changes: list[Note] = Field(
+        default_factory=list,
+        description="One short string per applied modification, e.g. 'supercell 4x4x1 replaces 3x3x1'.",
     )
 
 
@@ -427,6 +469,144 @@ def generate(body: GenerateRequest) -> BuildResult:
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(exc))
     return _make_build_result(intent, out, out.seed)
+
+
+@app.post(
+    "/api/refine",
+    response_model=RefineResponse,
+    tags=["pipeline"],
+    summary="Refine the current session's intent (interpret-only, never builds)",
+)
+def refine(body: RefineRequest) -> RefineResponse:
+    """Apply a follow-up request to the session's previous intent (Task 5).
+
+    Never builds and never switches the source material: a different material is
+    answered with a clarifying question telling the user to start a new chat.
+    Random-seed continuity is client-side — the client reuses the prior build's
+    seed (fresh on 'reroll') when it POSTs the refined intent to /api/build.
+    """
+    try:
+        intent, changes = llm.refine(body.text, body.previous_intent)
+    except llm.LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return RefineResponse(
+        intent=intent,
+        assumptions=list(intent.assumptions),
+        clarifying_question=intent.clarifying_question,
+        changes=changes,
+    )
+
+
+# --------------------------------------------------------------------------------------
+# Streaming pipeline (Task 7) — Server-Sent Events over the same build path
+# --------------------------------------------------------------------------------------
+
+
+def _streamed_build(
+    get_intent: Callable[[], Intent], seed: int | None
+) -> StreamingResponse:
+    """Shared SSE pipeline for /api/generate/stream and /api/refine/stream.
+
+    ``get_intent`` runs the "interpreting" stage (``llm.interpret`` or
+    ``llm.refine``) and must return a buildable Intent or raise. The pipeline
+    then builds with ``builder.build(..., progress=emit)`` so the builder's
+    stage callbacks stream in real time, and finishes with
+    ``_make_build_result`` behind a "writing_poscar" event.
+
+    The whole pipeline runs on a daemon worker thread pushing JSON payloads
+    into a :class:`queue.Queue`; the response generator drains the queue, so
+    a slow stage never buffers earlier events. Each ``data: {json}\\n\\n``
+    event carries ``stage`` and ``elapsed_ms`` — the milliseconds spent in
+    the *previous* stage (0 for the first event). Terminal events: ``done``
+    (with the full BuildResult under ``result``) or ``error`` (with
+    ``error``); the stream always closes after either. A clarifying question
+    is reported as an ``error`` event mirroring the non-streaming 422 detail,
+    because there is nothing to build yet.
+    """
+    events: queue.Queue[dict[str, Any] | None] = queue.Queue()
+    # Touched only by the worker thread; no lock needed.
+    timing = {"last": 0.0, "first": True}
+
+    def emit(stage: str, **extra: Any) -> None:
+        now = time.monotonic()
+        elapsed_ms = 0 if timing["first"] else round((now - timing["last"]) * 1000, 1)
+        timing["first"] = False
+        timing["last"] = now
+        payload: dict[str, Any] = {"stage": stage, "elapsed_ms": elapsed_ms}
+        payload.update(extra)
+        events.put(payload)
+
+    def worker() -> None:
+        try:
+            emit("interpreting")
+            intent = get_intent()
+            if intent.clarifying_question is not None:
+                emit(
+                    "error",
+                    error=f"clarifying_question: {intent.clarifying_question}",
+                )
+                return
+            out = builder.build(intent, seed=seed, progress=emit)
+            emit("writing_poscar")
+            result = _make_build_result(intent, out, out.seed)
+            emit("done", result=result.model_dump(mode="json"))
+        except HTTPException as exc:
+            emit("error", error=str(exc.detail))
+        except Exception as exc:  # noqa: BLE001 - the stream must report, never hang
+            log.warning("streaming build failed: %s", exc)
+            emit("error", error=str(exc))
+        finally:
+            events.put(None)
+
+    def stream():
+        threading.Thread(target=worker, daemon=True, name="poscar-stream").start()
+        while True:
+            item = events.get()
+            if item is None:
+                return
+            yield f"data: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@app.post(
+    "/api/generate/stream",
+    tags=["pipeline"],
+    summary="interpret + build in one call, streaming stage events (SSE)",
+)
+def generate_stream(body: GenerateRequest) -> StreamingResponse:
+    """Same pipeline as /api/generate with live progress over SSE.
+
+    Events: interpreting, querying_materials_project, building_lattice,
+    applying_operations, validating, writing_poscar, then done (with the
+    full BuildResult) or error. Accepts the same body as /api/generate.
+    """
+
+    def get_intent() -> Intent:
+        return llm.interpret(body.text)
+
+    return _streamed_build(get_intent, body.seed)
+
+
+@app.post(
+    "/api/refine/stream",
+    tags=["pipeline"],
+    summary="refine the session intent and build it, streaming stage events (SSE)",
+)
+def refine_stream(body: RefineRequest) -> StreamingResponse:
+    """Same pipeline as /api/refine followed by a build, streamed over SSE.
+
+    The refined Intent is built in the same request; a clarifying question
+    (different material, unparseable request) is an ``error`` event — nothing
+    is built. Accepts the same body as /api/refine; ``seed`` is used for the
+    build exactly as in /api/build.
+    """
+
+    def get_intent() -> Intent:
+        intent, _changes = llm.refine(body.text, body.previous_intent)
+        return intent
+
+    return _streamed_build(get_intent, body.seed)
 
 
 @app.get(

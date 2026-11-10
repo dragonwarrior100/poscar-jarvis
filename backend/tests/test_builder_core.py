@@ -567,3 +567,136 @@ def test_build_validation_warning_passes_through():
         "suspected too-short" in warning or "0." in warning
         for warning in out.warnings
     )
+
+
+# --------------------------------------------------------------------------------------
+# measured facts (Task 3): assumptions report the FINAL structure, and intent
+# assumptions that contradict the measurement become warnings
+# --------------------------------------------------------------------------------------
+
+
+def test_measured_final_structure_note_reports_real_geometry():
+    out = builder.build(tio2_intent(cell="conventional"))
+    note = next(a for a in out.assumptions if a.startswith("Measured final structure:"))
+    assert "TiO2" in note
+    assert "12 atoms" in note
+    a, b, c = out.structure.lattice.abc
+    alpha, beta, gamma = out.structure.lattice.angles
+    assert f"a={a:.3f}" in note
+    assert f"b={b:.3f}" in note
+    assert f"c={c:.3f}" in note
+    assert f"alpha={alpha:.2f}" in note
+    assert f"beta={beta:.2f}" in note
+    assert f"gamma={gamma:.2f}" in note
+
+
+def test_measured_final_structure_note_follows_operations():
+    # The note must describe the structure AFTER the supercell, not the source.
+    out = builder.build(
+        tio2_intent(
+            cell="conventional",
+            operations=[SupercellOp(op="supercell", scaling=[3, 3, 1])],
+        )
+    )
+    assert out.structure.num_sites == 108
+    note = next(a for a in out.assumptions if a.startswith("Measured final structure:"))
+    assert "108 atoms" in note
+    a, _b, _c = out.structure.lattice.abc
+    assert f"a={a:.3f}" in note  # 3x the conventional a
+
+
+def test_measured_slab_note_reports_layers_and_vacuum():
+    out = builder.build(
+        tio2_intent(
+            cell="conventional",
+            operations=[
+                SlabOp(op="slab", miller=[1, 0, 1], min_thickness_ang=12.0, vacuum_ang=15.0)
+            ],
+        )
+    )
+    note = next(a for a in out.assumptions if a.startswith("Measured slab:"))
+    _, gap = slab_thickness_gap(out.structure)
+    # Layer count: distinct z coordinates grouped at 0.5 A.
+    z = [site.coords[2] for site in out.structure]
+    layers = len({round(zi / 0.5) for zi in z})
+    assert f"{layers} atomic layers" in note
+    assert f"{gap:.2f} Å vacuum along c" in note
+
+
+def test_measured_slab_note_without_slab_op_when_vacuum_above_5a():
+    # A 2D monolayer has > 5 A vacuum along c but no slab op: the measured
+    # note must still report the vacuum and layer count.
+    out = builder.build(Intent(source=Source(kind="formula", value="MoS2 monolayer")))
+    _, gap = slab_thickness_gap(out.structure)
+    assert gap > 5.0
+    assert any(a.startswith("Measured slab:") for a in out.assumptions)
+
+
+def test_bulk_structure_has_no_measured_slab_note():
+    # A conventional bulk cell has no vacuum along c: no slab note.
+    out = builder.build(tio2_intent(cell="conventional"))
+    assert not any(a.startswith("Measured slab:") for a in out.assumptions)
+
+
+def test_intent_atom_count_mismatch_warns():
+    intent = tio2_intent(
+        cell="conventional",
+        assumptions=["Supercell built; the final cell has 107 atoms"],
+    )
+    out = builder.build(intent)
+    assert out.structure.num_sites == 12
+    assert any(
+        "stated 107 atoms but measured structure has 12 atoms; "
+        "using measured value" in warning
+        for warning in out.warnings
+    )
+
+
+def test_matching_intent_atom_count_does_not_warn():
+    intent = tio2_intent(
+        cell="conventional",
+        assumptions=["Conventional anatase cell with 12 atoms"],
+    )
+    out = builder.build(intent)
+    assert not any("using measured value" in warning for warning in out.warnings)
+
+
+def test_slab_vacuum_mismatch_warns():
+    intent = tio2_intent(
+        cell="conventional",
+        operations=[
+            SlabOp(op="slab", miller=[1, 0, 1], min_thickness_ang=12.0, vacuum_ang=15.0)
+        ],
+        assumptions=["Slab with 25 Å of vacuum separating periodic images"],
+    )
+    out = builder.build(intent)
+    _, gap = slab_thickness_gap(out.structure)
+    assert 15.0 <= gap < 24.5  # measured vacuum genuinely differs from 25 Å
+    assert any(
+        "Å vacuum but measured structure has" in warning
+        and "using measured value" in warning
+        for warning in out.warnings
+    )
+
+
+def test_canned_assumptions_never_trigger_measured_warnings():
+    # The normal canned/prose assumptions carry no atom-count / layer /
+    # vacuum number patterns, so the comparison must stay silent.
+    intent = tio2_intent(
+        cell="conventional",
+        assumptions=["Interpreted 'anatase TiO2' as the I4_1/amd polymorph"],
+        operations=[SupercellOp(op="supercell", scaling=[2, 2, 1])],
+    )
+    out = builder.build(intent)
+    assert not any("using measured value" in warning for warning in out.warnings)
+
+
+def test_build_does_not_mutate_intent():
+    intent = tio2_intent(
+        cell="conventional",
+        assumptions=["Interpreted 'anatase TiO2' as the I4_1/amd polymorph"],
+        operations=[SupercellOp(op="supercell", scaling=[2, 2, 1])],
+    )
+    snapshot = intent.model_dump()
+    builder.build(intent, seed=1)
+    assert intent.model_dump() == snapshot

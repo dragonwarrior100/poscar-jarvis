@@ -27,9 +27,8 @@ spec:
     spec:
       containers:
         - name: app
-          # Replace with your registry path after `docker push`
-          image: ghcr.io/dragonwarrior100/poscar-jarvis:0.1.0
-          imagePullPolicy: IfNotPresent
+          image: ghcr.io/dragonwarrior100/poscar-jarvis:latest
+          imagePullPolicy: Always
           ports:
             - containerPort: 8000
               name: http

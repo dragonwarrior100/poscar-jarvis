@@ -13,8 +13,8 @@ spec:
     spec:
       containers:
         - name: eval
-          image: poscar-jarvis:latest
-          imagePullPolicy: IfNotPresent
+          image: ghcr.io/dragonwarrior100/poscar-jarvis:latest
+          imagePullPolicy: Always
           command: ["python", "-m", "app.eval"]
           args: ["--threshold", "0.9"]
           envFrom:

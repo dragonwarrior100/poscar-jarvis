@@ -1,15 +1,18 @@
 /**
- * HistoryPanel — left-hand session history (AGENTS.md §9).
+ * HistoryPanel — left-hand session history (AGENTS.md §9, Task 6).
  *
- * Lists this session's builds, newest first (the parent controls order).
- * Clicking an entry reloads that build (parent reacts to `onSelect`);
- * the active build is highlighted in cyan. Includes an empty state for a
- * fresh session and an optional clear-history action.
+ * Builds are grouped under a header per chat session (chatId); within a group
+ * the render order is the parent's choice (newest first). Clicking an entry
+ * reloads that build (parent reacts to `onSelect`); the active build is
+ * highlighted in cyan. Includes an empty state for a fresh session and an
+ * optional clear-history action.
  */
 
 export interface HistoryEntry {
   /** BuildResult.job_id — the reload key. */
   jobId: string;
+  /** Chat session this build belongs to; entries sharing an id form one group. */
+  chatId: string;
   /** Hill formula, e.g. "TiO2". */
   formula: string;
   /** The original English request, shown as the entry's context line. */
@@ -31,6 +34,31 @@ export interface HistoryPanelProps {
   onClear?: () => void;
   /** Extra Tailwind classes for the root element. */
   className?: string;
+}
+
+interface ChatGroup {
+  chatId: string;
+  /** 1-based display label, ordered by first appearance in `entries`. */
+  index: number;
+  entries: HistoryEntry[];
+}
+
+/**
+ * Group entries into consecutive chatId runs. History is newest-first, so a
+ * chat's builds are adjacent; interleaving cannot happen in practice, but this
+ * also tolerates it by starting a new run.
+ */
+function groupByChat(entries: HistoryEntry[]): ChatGroup[] {
+  const groups: ChatGroup[] = [];
+  for (const entry of entries) {
+    const last = groups[groups.length - 1];
+    if (last && last.chatId === entry.chatId) {
+      last.entries.push(entry);
+    } else {
+      groups.push({ chatId: entry.chatId, index: groups.length + 1, entries: [entry] });
+    }
+  }
+  return groups;
 }
 
 function formatTime(epochMs: number): string {
@@ -73,43 +101,57 @@ export default function HistoryPanel({
             Your requests will appear here.
           </p>
         ) : (
-          <ul className="space-y-1">
-            {entries.map((entry) => {
-              const selected = entry.jobId === selectedJobId;
-              return (
-                <li key={entry.jobId}>
-                  <button
-                    type="button"
-                    onClick={() => onSelect(entry.jobId)}
-                    aria-current={selected ? 'true' : undefined}
-                    className={`w-full rounded border px-3 py-2 text-left transition-colors ${
-                      selected
-                        ? 'border-cyan-400/60 bg-cyan-400/10'
-                        : 'border-transparent bg-neutral-900/40 hover:border-neutral-700 hover:bg-neutral-900/70'
-                    }`}
-                  >
-                    <span className="flex items-baseline justify-between gap-2">
-                      <span
-                        className={`font-mono text-sm font-semibold ${
-                          selected ? 'text-cyan-300' : 'text-neutral-200'
-                        }`}
-                      >
-                        {entry.formula}
-                      </span>
-                      <span className="shrink-0 font-mono text-[11px] text-neutral-500">
-                        {entry.nsites} {entry.nsites === 1 ? 'atom' : 'atoms'}
-                      </span>
-                    </span>
-                    <span className="mt-0.5 block truncate font-mono text-[11px] text-neutral-500">
-                      {entry.request ? truncate(entry.request, 60) : '—'}
-                    </span>
-                    <span className="mt-0.5 block font-mono text-[11px] text-neutral-700">
-                      {formatTime(entry.createdAt)}
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
+          <ul className="space-y-2">
+            {groupByChat(entries).map((group) => (
+              <li key={group.chatId}>
+                <div className="flex items-baseline justify-between gap-2 px-3 pb-1 pt-1">
+                  <span className="font-mono text-[10px] uppercase tracking-[0.25em] text-cyan-500/70">
+                    Chat {group.index}
+                  </span>
+                  <span className="font-mono text-[10px] text-neutral-700">
+                    {group.entries.length} {group.entries.length === 1 ? 'build' : 'builds'}
+                  </span>
+                </div>
+                <ul className="space-y-1">
+                  {group.entries.map((entry) => {
+                    const selected = entry.jobId === selectedJobId;
+                    return (
+                      <li key={entry.jobId}>
+                        <button
+                          type="button"
+                          onClick={() => onSelect(entry.jobId)}
+                          aria-current={selected ? 'true' : undefined}
+                          className={`w-full rounded border px-3 py-2 text-left transition-colors ${
+                            selected
+                              ? 'border-cyan-400/60 bg-cyan-400/10'
+                              : 'border-transparent bg-neutral-900/40 hover:border-neutral-700 hover:bg-neutral-900/70'
+                          }`}
+                        >
+                          <span className="flex items-baseline justify-between gap-2">
+                            <span
+                              className={`font-mono text-sm font-semibold ${
+                                selected ? 'text-cyan-300' : 'text-neutral-200'
+                              }`}
+                            >
+                              {entry.formula}
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] text-neutral-500">
+                              {entry.nsites} {entry.nsites === 1 ? 'atom' : 'atoms'}
+                            </span>
+                          </span>
+                          <span className="mt-0.5 block truncate font-mono text-[11px] text-neutral-500">
+                            {entry.request ? truncate(entry.request, 60) : '—'}
+                          </span>
+                          <span className="mt-0.5 block font-mono text-[11px] text-neutral-700">
+                            {formatTime(entry.createdAt)}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </li>
+            ))}
           </ul>
         )}
       </div>

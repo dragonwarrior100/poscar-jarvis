@@ -1,0 +1,4 @@
+# Task 9: voice
+1. Voice picker: list speechSynthesis voices (handle the async voiceschanged event). Default order: "Microsoft Ryan Online (Natural)" en-GB, "Microsoft Thomas Online (Natural)", "Google UK English Male", "Daniel" en-GB, any en-GB male, any en voice. Add a small settings dropdown with rate (default 0.97) and pitch (default 0.9) sliders, all saved in localStorage. Keep the mute toggle.
+2. Rewrite prompts/narrate.md for a calm, dry, concise assistant tone, one or two sentences, using only real measured values passed in, for example: "Structure ready. Anatase TiO2, 107 atoms, one oxygen vacancy. Shortest bond 1.93 angstroms." Never invent numbers. For clarifying questions, speak the question naturally and reopen the mic.
+3. Run: cd frontend && npm run build, and report any errors.

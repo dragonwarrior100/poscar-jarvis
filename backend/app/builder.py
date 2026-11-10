@@ -55,8 +55,9 @@ import inspect
 import logging
 import math
 import random
+import re
 from dataclasses import dataclass, field
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import numpy as np
 from pymatgen.core import Composition, Element, Lattice, Structure
@@ -150,8 +151,11 @@ class BuildOutput:
 
     ``assumptions`` start with the intent's own interpretation notes (shown to
     the user, editable in the UI) followed by builder-added notes (which entry
-    was picked, which cell setting, ...). ``warnings`` are filled by
-    :mod:`app.validate` in a later task; the builder itself emits none yet.
+    was picked, which cell setting, ...) and ending with measured facts
+    computed from the final structure (formula, atom count, lattice
+    parameters; layer count and vacuum for slabs). ``warnings`` come from
+    :mod:`app.validate` plus builder-added notes whenever an intent
+    assumption contradicts the measured structure.
     """
 
     structure: Structure
@@ -1201,22 +1205,169 @@ def apply_operation(
 
 
 # --------------------------------------------------------------------------------------
+# Measured facts (Task 3): numbers reported to the user come from the FINAL
+# structure, never from the LLM intent. If the intent disagrees with the
+# measurement, the measurement wins and a warning is added.
+# --------------------------------------------------------------------------------------
+
+#: Bucket width (Å) for the measured slab layer count: z coordinates are
+#: grouped at this granularity, so atoms within 0.5 Å count as one layer.
+_LAYER_BUCKET_ANG = 0.5
+
+#: Vacuum along c above which the measured-facts note reports the slab
+#: geometry (layer count + vacuum) even without an explicit slab op — 2D
+#: monolayers and boxed molecules also carry vacuum along c.
+_REPORT_VACUUM_ABOVE_ANG = 5.0
+
+#: Tolerance (Å) between a vacuum value stated in an intent assumption and
+#: the measured vacuum before the mismatch becomes a warning.
+_VACUUM_MISMATCH_TOL_ANG = 0.5
+
+#: A number immediately followed by "atom(s)" / "site(s)" in an assumption.
+_ATOMS_IN_NOTE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:atoms?|sites?)\b")
+
+#: A number immediately followed by "layer(s)" in an assumption.
+_LAYERS_IN_NOTE_RE = re.compile(r"(\d+)\s*layers?\b")
+
+#: A number immediately followed by an angstrom unit (Å / å / angstrom(s) /
+#: bare capital A) in an assumption.
+_VACUUM_IN_NOTE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:Å|å|[Aa]ngstroms?|A\b)")
+
+
+def _layer_count(structure: Structure, bucket: float = _LAYER_BUCKET_ANG) -> int:
+    """Distinct atomic layers along c: Cartesian z grouped at 0.5 Å.
+
+    Two atoms whose z coordinates round into the same 0.5 Å bucket belong to
+    one layer. Read-only: the structure is never modified.
+    """
+    z = structure.cart_coords[:, 2]
+    if z.size == 0:  # pragma: no cover - the validator rejects empty structures
+        return 0
+    return len({int(round(float(zi) / bucket)) for zi in z})
+
+
+def _measured_facts(
+    structure: Structure, *, is_slab: bool
+) -> tuple[list[str], dict[str, float]]:
+    """Measured geometry of the final structure.
+
+    Returns ``(assumption notes, measured numbers)``. The notes are appended
+    to the build's resolved assumptions; the numbers feed
+    :func:`_measured_fact_warnings` so intent claims that contradict the
+    measurement can be flagged. Everything is computed from ``structure``
+    itself — the LLM intent is never the source of a reported number.
+
+    ``is_slab`` is true when a slab op was applied; slab geometry (layer
+    count, vacuum along c) is additionally reported when the measured vacuum
+    exceeds :data:`_REPORT_VACUUM_ABOVE_ANG` even without a slab op (2D
+    monolayers, boxed molecules).
+    """
+    a, b, c = structure.lattice.abc
+    alpha, beta, gamma = structure.lattice.angles
+    formula = structure.composition.reduced_formula
+    n = structure.num_sites
+    notes = [
+        (
+            f"Measured final structure: {formula}, {n} atoms; "
+            f"lattice a={a:.3f} b={b:.3f} c={c:.3f} Å, "
+            f"alpha={alpha:.2f} beta={beta:.2f} gamma={gamma:.2f}°."
+        )
+    ]
+    measured: dict[str, float] = {"nsites": float(n)}
+    vacuum = validate._vacuum_gap_along_c(structure)
+    if is_slab or vacuum > _REPORT_VACUUM_ABOVE_ANG:
+        layers = _layer_count(structure)
+        notes.append(
+            f"Measured slab: {layers} atomic layers, {vacuum:.2f} Å vacuum along c."
+        )
+        measured["layers"] = float(layers)
+        measured["vacuum"] = vacuum
+    return notes, measured
+
+
+def _measured_fact_warnings(
+    intent_assumptions: list[str],
+    *,
+    is_slab: bool,
+    measured: dict[str, float],
+) -> list[str]:
+    """Warnings for intent assumptions that contradict the measured structure.
+
+    Only the intent's own assumptions are scanned (the builder's resolved
+    notes state measurements, not claims). Patterns checked:
+
+    * a number before "atoms"/"sites" that differs from the measured count;
+    * when a slab was applied: a number before "layers" that differs from the
+      measured layer count, and a number before an angstrom unit that differs
+      from the measured vacuum by more than 0.5 Å.
+
+    Ordinary prose assumptions without such number patterns produce nothing.
+    """
+    nsites = int(measured["nsites"])
+    warnings: list[str] = []
+    for note in intent_assumptions:
+        match = _ATOMS_IN_NOTE_RE.search(note)
+        if match and float(match.group(1)) != float(nsites):
+            warnings.append(
+                f"Intent assumption stated {match.group(1)} atoms but measured "
+                f"structure has {nsites} atoms; using measured value."
+            )
+        if is_slab and "layers" in measured:
+            match = _LAYERS_IN_NOTE_RE.search(note)
+            if match and int(match.group(1)) != int(measured["layers"]):
+                warnings.append(
+                    f"Intent assumption stated {match.group(1)} layers but "
+                    f"measured structure has {int(measured['layers'])} layers; "
+                    "using measured value."
+                )
+            match = _VACUUM_IN_NOTE_RE.search(note)
+            if (
+                match
+                and "vacuum" in measured
+                and abs(float(match.group(1)) - measured["vacuum"])
+                > _VACUUM_MISMATCH_TOL_ANG
+            ):
+                warnings.append(
+                    f"Intent assumption stated {match.group(1)} Å vacuum but "
+                    f"measured structure has {measured['vacuum']:.2f} Å; "
+                    "using measured value."
+                )
+    return warnings
+
+
+# --------------------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------------------
 
 
-def build(intent: Union[Intent, dict[str, Any]], seed: Optional[int] = None) -> BuildOutput:
+def build(
+    intent: Union[Intent, dict[str, Any]],
+    seed: Optional[int] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> BuildOutput:
     """Build a structure from a validated intent.
 
     * ``seed`` — ``None`` draws a fresh seed (returned in :attr:`BuildOutput.seed`
       so the caller can reproduce the build); an explicit seed makes every
       random choice downstream reproducible (AGENTS.md §4).
+    * ``progress`` — optional ``callback(stage_name)`` for coarse build
+      progress (Task 7 streaming). Called with
+      ``"querying_materials_project"`` just before source resolution,
+      ``"building_lattice"`` right after it, ``"applying_operations"`` before
+      the operation list runs and ``"validating"`` before final validation.
+      The callback must never raise; when ``None`` (the default) behaviour is
+      identical.
     * Operations run **in list order**.
     * ``assumptions`` are the intent's own notes followed by the builder's
       resolution notes. For molecule sources the boxing assumption reports
       the *effective* padding: the last ``box_molecule`` op's
       ``padding_ang`` if one is present, otherwise the default
-      ``prototypes.MOLECULE_PADDING_ANG``.
+      ``prototypes.MOLECULE_PADDING_ANG``. The list ends with **measured
+      facts** (formula, atom count, lattice parameters, and — for slabs or
+      any structure with > 5 Å vacuum along c — layer count and vacuum)
+      computed from the final structure, never copied from the intent.
+      Intent assumptions whose stated atom counts, layer counts or vacuum
+      contradict the measurement add a warning; the measured value wins.
     * An intent carrying a ``clarifying_question`` is rejected: the question
       must be answered before anything is built (AGENTS.md §4).
     """
@@ -1231,7 +1382,13 @@ def build(intent: Union[Intent, dict[str, Any]], seed: Optional[int] = None) -> 
         raise ValueError(f"seed must be in 0..{_SEED_MAX - 1}, got {seed}")
     rng = random.Random(seed)
 
+    if progress is not None:
+        progress("querying_materials_project")
     structure, mp_id, resolved = resolve_source(intent.source, intent.cell)
+    if progress is not None:
+        progress("building_lattice")
+    if progress is not None:
+        progress("applying_operations")
     for op in intent.operations:
         structure = apply_operation(structure, op, rng)
 
@@ -1247,12 +1404,29 @@ def build(intent: Union[Intent, dict[str, Any]], seed: Optional[int] = None) -> 
 
     # Track slab vacuum for final validation
     slab_vacuum_ang = None
+    has_slab_op = False
     for op in intent.operations:
         if isinstance(op, SlabOp):
+            has_slab_op = True
             slab_vacuum_ang = op.vacuum_ang
 
     # Validate the final structure with slab_vacuum_ang if any slab op was applied
+    if progress is not None:
+        progress("validating")
     warnings = validate.validate_structure(structure, slab_vacuum_ang=slab_vacuum_ang)
+
+    # Measured facts (Task 3): computed from the FINAL structure so reported
+    # numbers are never the LLM's guesses. Disagreements with the intent's
+    # own assumptions become warnings; the measured value wins.
+    measured_notes, measured = _measured_facts(structure, is_slab=has_slab_op)
+    resolved.extend(measured_notes)
+    warnings.extend(
+        _measured_fact_warnings(
+            intent.assumptions,
+            is_slab=has_slab_op,
+            measured=measured,
+        )
+    )
 
     assumptions = list(intent.assumptions) + resolved
     log.info(

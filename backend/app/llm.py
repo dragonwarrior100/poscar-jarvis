@@ -6,17 +6,25 @@ Voyager wire format (assumed OpenAI-compatible ``POST {VOYAGER_BASE_URL}/chat/co
 ``Authorization: Bearer {ASU_API_KEY}`` — unconfirmed until the user reports
 ``/api/diagnostics`` from the cluster). No other module may depend on that shape.
 
-Two calls are exposed:
+Three calls are exposed:
 
 * :func:`interpret` — text -> validated :class:`Intent`, with a retry loop that
   feeds Pydantic validation errors back to the model (max 2 retries, AGENTS.md §1).
   A deterministic fast path answers the canonical example prompts without any
   network call.
+* :func:`refine` — text + the session's previous :class:`Intent` ->
+  ``(updated Intent, changes)`` for iterative chat (Task 5). The fast path is
+  deliberately NOT consulted: a session is active, so the previous intent is the
+  context. A new supercell/strain/slab replaces the existing op, "add" appends,
+  "remove" deletes, "reroll" keeps the intent and reports the reroll; naming a
+  different material yields a clarifying "start a new chat" Intent.
 * :func:`narrate` — built-structure summary -> 1-2 spoken-style sentences
   (``prompts/narrate.md``).
 
 ``DEV_MOCK=1`` replaces the network entirely: canned intents cover the example
-prompts, narration is templated. No secrets are ever logged.
+prompts, missing-context / underspecified requests ("like before", "make it
+bigger") get a clarifying-question Intent, narration is templated. No secrets
+are ever logged.
 
 Failure modes
 -------------
@@ -391,12 +399,17 @@ def interpret(text: str) -> Intent:
     caller asks it instead of building.
 
     Tries :func:`_fast_path` first: the canonical example prompts are answered
-    from canned intents with no Voyager round-trip.
+    from canned intents with no Voyager round-trip. Under ``DEV_MOCK=1``,
+    missing-context requests ("like before", "make it bigger") are answered
+    with a clarifying-question Intent before the canned intents are tried.
     """
     fast = _fast_path(text)
     if fast is not None:
         return fast
     if DEV_MOCK:
+        underspecified = _mock_underspecified(text)
+        if underspecified is not None:
+            return underspecified
         return _mock_interpret(text)
 
     messages: list[dict[str, str]] = [
@@ -430,6 +443,127 @@ def interpret(text: str) -> Intent:
                 )
     raise LLMError(
         "could not produce a valid Intent after "
+        f"{_MAX_INTERPRET_ATTEMPTS} attempts: {' | '.join(p[:500] for p in problems[-2:])}"
+    )
+
+
+# --------------------------------------------------------------------------------------
+# refine: text + previous Intent -> (updated Intent, changes) — Task 5
+# --------------------------------------------------------------------------------------
+
+#: Appended to the interpret system prompt in refinement mode. interpret.md carries
+#: the semantics ("Refinement mode" section); this block pins the output ENVELOPE,
+#: which differs from plain interpretation: {"intent": ..., "changes": [...]}.
+_REFINE_MODE_ADDENDUM = """
+## Refinement mode — output envelope
+
+When the user message contains a "Previous intent JSON" block you are in REFINEMENT
+MODE and the output envelope differs from normal interpretation. Return ONE JSON
+object of exactly this shape:
+
+{"intent": <the full updated Intent object>, "changes": [<short strings>]}
+
+"intent" must validate against the Intent schema; "changes" lists each modification
+in a few words, e.g. "supercell 4x4x1 replaces 3x3x1" or "added 1 sulfur vacancy".
+Follow the "Refinement mode" rules: never switch the source to a different material
+(ask the user to start a new chat instead — return the PREVIOUS intent unchanged with
+the clarifying question set); a new supercell, strain or slab REPLACES the existing
+operation of that type; "add X" APPENDS a defect operation; "remove X" DELETES the
+matching operations; "reroll" leaves the intent unchanged and returns
+changes ["rerolled defect placement"] (the client mints a new seed).
+"""
+
+
+def _refine_system_prompt() -> str:
+    return f"{_interpret_system_prompt()}\n{_REFINE_MODE_ADDENDUM}"
+
+
+def _parse_refine_output(raw: str) -> tuple[Intent, list[str]]:
+    """Validate the refinement envelope ``{"intent": ..., "changes": [...]}``.
+
+    Raises :class:`LLMError` (user-safe message, fed back to the model on retry)
+    when the output is not that shape.
+    """
+    parsed = _extract_json(raw)
+    if not isinstance(parsed, dict) or "intent" not in parsed:
+        raise LLMError(
+            'refinement output must be an object {"intent": {...}, "changes": [...]}; '
+            f"got: {str(parsed)[:200]!r}"
+        )
+    intent = Intent.model_validate(parsed["intent"])
+    changes = parsed.get("changes", [])
+    if not isinstance(changes, list) or not all(
+        isinstance(change, str) and change.strip() for change in changes
+    ):
+        raise LLMError('"changes" must be a list of non-empty strings')
+    return intent, [change.strip() for change in changes]
+
+
+def refine(text: str, previous_intent: Intent) -> tuple[Intent, list[str]]:
+    """Apply a refinement request to the session's previous Intent (Task 5).
+
+    Returns ``(updated Intent, changes)`` where ``changes`` is a list of short
+    human-readable strings, one per modification. The Intent may carry a
+    ``clarifying_question`` (different material / unparseable request); the caller
+    asks it and keeps the session instead of building.
+
+    Never consults :func:`_fast_path`: a session is active, so the previous intent
+    is the context the fast path cannot see. Under ``DEV_MOCK=1`` the deterministic
+    :func:`_mock_refine` implements the replacement / add / remove / reroll rules.
+
+    Failure modes: same transport and retry semantics as :func:`interpret` — an
+    envelope that fails Intent validation is fed back to the model (max 3 attempts
+    total), then ``LLMError`` with the (truncated) validation errors.
+    """
+    text = text.strip()
+    if not text:
+        raise LLMError("refine requires non-empty text")
+    if DEV_MOCK:
+        return _mock_refine(text, previous_intent)
+
+    previous_json = json.dumps(
+        previous_intent.model_dump(mode="json", exclude_none=True), indent=2
+    )
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": _refine_system_prompt()},
+        {
+            "role": "user",
+            "content": (
+                "Previous intent JSON (the material the user is refining — do not "
+                "change its source unless asked to start a new material):\n"
+                f"{previous_json}\n\n"
+                f"User refinement request: {text}"
+            ),
+        },
+    ]
+    problems: list[str] = []
+    for attempt in range(1, _MAX_INTERPRET_ATTEMPTS + 1):
+        raw = _chat_completion(
+            messages,
+            max_tokens=2048,
+            temperature=0.0,
+            want_json=True,
+            reasoning_effort=VOYAGER_REASONING_EFFORT or None,
+        )
+        messages.append({"role": "assistant", "content": raw})
+        try:
+            return _parse_refine_output(raw)
+        except (LLMError, ValidationError) as exc:
+            problems.append(str(exc))
+            log.warning("refine attempt %d failed validation: %s", attempt, exc)
+            if attempt < _MAX_INTERPRET_ATTEMPTS:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous output was rejected. Fix ONLY these "
+                            "problems and return the corrected refinement JSON "
+                            f'{{"intent": ..., "changes": [...]}}:\n{exc}'
+                        ),
+                    }
+                )
+    raise LLMError(
+        "could not produce a valid refinement after "
         f"{_MAX_INTERPRET_ATTEMPTS} attempts: {' | '.join(p[:500] for p in problems[-2:])}"
     )
 
@@ -568,6 +702,70 @@ _MOCK_EXAMPLES = (
 )
 
 
+#: Phrases that refer to context this app does not have (Task 3): there is no
+#: session memory of earlier structures, so "like before" cannot be honoured
+#: — the request must be answered with a clarifying question, not a guess.
+_MISSING_CONTEXT_PHRASES: tuple[str, ...] = (
+    "earlier structure",
+    "like before",
+    "previous structure",
+    "same as before",
+    "as before",
+    "like last time",
+)
+
+#: A bare "make it / change it ..." request with no material, operation or
+#: number attached ("make it bigger", "change it").
+_BARE_REQUEST_RE = re.compile(r"^(?:make|change|modify|update|redo)\s+(?:it|that|this)\b")
+
+
+def _mock_clarifying_intent(question: str) -> Intent:
+    """A valid Intent that only carries a clarifying question (never built)."""
+    return Intent.model_validate(
+        {
+            "source": {"kind": "formula", "value": "Si", "selection": "ground_state"},
+            "cell": "as_is",
+            "operations": [],
+            "output": {},
+            "assumptions": [],
+            "clarifying_question": question,
+            "confidence": 0.3,
+        }
+    )
+
+
+def _mock_underspecified(text: str) -> Intent | None:
+    """DEV_MOCK: missing-context / underspecified requests -> clarifying question.
+
+    Two deterministic branches, both answering with ``confidence=0.3`` and a
+    spoken-friendly question (the intent is never built — the API layer
+    refuses intents carrying a ``clarifying_question``):
+
+    * the request refers to an earlier structure ("the earlier structure",
+      "like before", "same as before", ...): there is no session memory, so
+      the user must name the material and the change;
+    * the request is a bare "make it / change it" with no operation keyword
+      and no digits ("make it bigger", "change it"): nothing to act on.
+
+    Returns ``None`` when neither branch applies, so the canned intents (and
+    their loud failure for unknown text) keep working unchanged.
+    """
+    lowered = text.lower().strip()
+    if any(phrase in lowered for phrase in _MISSING_CONTEXT_PHRASES):
+        return _mock_clarifying_intent(
+            "I don't have an earlier structure in this conversation — "
+            "which material should I apply that to, and with what change?"
+        )
+    if _BARE_REQUEST_RE.match(lowered) and not any(
+        keyword in lowered for keyword in _OP_KEYWORDS
+    ) and not any(char.isdigit() for char in lowered):
+        return _mock_clarifying_intent(
+            "What exactly should I change? Name a material and an operation, "
+            "e.g. 'a 2x2x2 supercell of anatase TiO2'."
+        )
+    return None
+
+
 def _mock_interpret(text: str) -> Intent:
     """Canned intents for the example prompts; anything else fails loudly."""
     lowered = text.lower()
@@ -582,6 +780,503 @@ def _mock_interpret(text: str) -> Intent:
 
 def _mock_narrate(summary: str) -> str:
     return f"Done. {summary.rstrip('.')}. Ready to download."
+
+
+# --------------------------------------------------------------------------------------
+# DEV_MOCK: deterministic refinement (Task 5) — no network, no LLM
+# --------------------------------------------------------------------------------------
+
+#: Refinement-supercell shape, e.g. "make it 4x4x1" / "4 x 4 x 1".
+_REFINE_SUPERCELL_RE = re.compile(r"(\d+)\s*[x×]\s*(\d+)\s*[x×]\s*(\d+)")
+#: A percent value, e.g. "2%" or "3 percent".
+_REFINE_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:%|percent)")
+#: Miller indices in parentheses, e.g. "(1 1 0)".
+_REFINE_MILLER_PAREN_RE = re.compile(r"\(\s*(-?\d+)\s+(-?\d+)\s+(-?\d+)\s*\)")
+#: Miller indices next to a surface word, e.g. "1 0 1 surface" or "miller 1 1 0".
+_REFINE_MILLER_CUE_RE = re.compile(
+    r"(?:(?:miller|plane|facet|surface|slab)\D{0,12}|\b)"
+    r"\(?(-?\d+)\s+(-?\d+)\s+(-?\d+)\)?\s*(?=$|[\s,.)]|miller|plane|facet|surface|slab)"
+)
+_REFINE_THICKNESS_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(?:angstrom|å|a\b)?\s*(?:thick|thickness)"
+)
+_REFINE_VACUUM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:angstrom|å|a\b)?\s*vacuum")
+#: Count words allowed between "replace" and the element, e.g. "replace one Ti with Nb".
+_REFINE_COUNT_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+_REFINE_SUBSTITUTE_RE = re.compile(
+    r"(?:replace|substitut\w*)\s+(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?"
+    r"([a-z]+)\s+(?:with|by)\s+([a-z]+)\b"
+)
+_REFINE_DOPED_WITH_RE = re.compile(
+    r"\b(?:dop\w*|substitut\w*)\b[^.]{0,40}?\b(?:with|by)\s+"
+    r"(?:\d+(?:\.\d+)?\s*(?:%|percent(?:age)?)\s+)?([a-z]+)\b"
+)
+#: Amount-first substitution without "with/by": "substitute 10% niobium".
+#: Only tried when no "with"/"by" form matched, so "replace X with Y" wins.
+_REFINE_SUBSTITUTE_AMOUNT_RE = re.compile(
+    r"\b(?:substitut\w*|dop\w*)\b\s+"
+    r"(?:\d+(?:\.\d+)?\s*(?:%|percent(?:age)?)\s+)?([a-z]+)\b"
+)
+
+#: Spelled-out element names -> symbols (the common ones; best-effort, DEV_MOCK only).
+_ELEMENT_NAMES: dict[str, str] = {
+    "hydrogen": "H", "helium": "He", "lithium": "Li", "beryllium": "Be",
+    "boron": "B", "carbon": "C", "nitrogen": "N", "oxygen": "O", "fluorine": "F",
+    "neon": "Ne", "sodium": "Na", "magnesium": "Mg", "aluminum": "Al",
+    "aluminium": "Al", "silicon": "Si", "phosphorus": "P", "sulfur": "S",
+    "sulphur": "S", "chlorine": "Cl", "argon": "Ar", "potassium": "K",
+    "calcium": "Ca", "scandium": "Sc", "titanium": "Ti", "vanadium": "V",
+    "chromium": "Cr", "manganese": "Mn", "iron": "Fe", "cobalt": "Co",
+    "nickel": "Ni", "copper": "Cu", "zinc": "Zn", "gallium": "Ga",
+    "germanium": "Ge", "arsenic": "As", "selenium": "Se", "bromine": "Br",
+    "krypton": "Kr", "rubidium": "Rb", "strontium": "Sr", "yttrium": "Y",
+    "zirconium": "Zr", "niobium": "Nb", "molybdenum": "Mo", "technetium": "Tc",
+    "ruthenium": "Ru", "rhodium": "Rh", "palladium": "Pd", "silver": "Ag",
+    "cadmium": "Cd", "indium": "In", "tin": "Sn", "antimony": "Sb",
+    "tellurium": "Te", "iodine": "I", "xenon": "Xe", "barium": "Ba",
+    "hafnium": "Hf", "tantalum": "Ta", "tungsten": "W", "wolfram": "W",
+    "rhenium": "Re", "osmium": "Os", "iridium": "Ir", "platinum": "Pt",
+    "gold": "Au", "mercury": "Hg", "lead": "Pb", "bismuth": "Bi", "uranium": "U",
+}
+
+#: Common material names -> formula, for "names a different material" detection.
+_MATERIAL_NAME_TO_FORMULA: dict[str, str] = {
+    "silicon": "Si", "gold": "Au", "iron": "Fe", "platinum": "Pt",
+    "copper": "Cu", "graphene": "C", "graphite": "C", "diamond": "C",
+    "water": "H2O", "quartz": "SiO2", "silica": "SiO2", "alumina": "Al2O3",
+    "aluminum": "Al", "aluminium": "Al", "salt": "NaCl",
+    "sodium chloride": "NaCl",
+}
+
+#: Phrases that explicitly announce a different material / new chat.
+_DIFFERENT_MATERIAL_PHRASES: tuple[str, ...] = (
+    "new material",
+    "different material",
+    "switch to",
+    "instead of",
+)
+
+#: English words that are also element symbols; never treated as a named material
+#: in different-material detection (formula words must also have 2+ distinct symbols).
+_FORMULA_WORD_STOPWORDS = frozenset(
+    {
+        "no", "in", "at", "as", "am", "he", "be", "of", "or", "is", "it",
+        "on", "to", "do", "go", "up", "me", "my", "by", "an", "a", "the",
+        "and", "with", "for", "sc", "se", "cs", "ho", "ir", "os", "nb",
+        "nd", "sn", "sb", "te", "pm", "sm", "dy",
+    }
+)
+
+#: English function words that are also element symbols. These are never resolved
+#: as element symbols from free text (a lone "in" is Indium only by accident);
+#: real element-symbol words like "Nb" or "Sn" ARE resolved.
+_AMBIGUOUS_ENGLISH_WORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "of", "to", "on", "in", "at", "as",
+        "am", "is", "it", "be", "he", "by", "for", "with", "do", "go", "up",
+        "me", "my", "no",
+    }
+)
+
+
+def _element_from_word(word: str) -> str | None:
+    """Resolve one word to an element symbol: full name or symbol, best-effort."""
+    cleaned = word.strip().strip(".,;:!?()").lower()
+    if not cleaned:
+        return None
+    if cleaned in _ELEMENT_NAMES:
+        return _ELEMENT_NAMES[cleaned]
+    capitalized = cleaned.capitalize()
+    if (
+        len(cleaned) >= 2
+        and capitalized in ELEMENTS
+        and cleaned not in _AMBIGUOUS_ENGLISH_WORDS
+    ):
+        return capitalized
+    return None
+
+
+def _formula_words_in(text: str) -> list[str]:
+    """Capitalized words that are exactly a formula (``TiO2``, ``NaCl``)."""
+    found: list[str] = []
+    for word in re.split(r"[\s,.;:!?()\[\]{}\"]+", text):
+        if len(word) < 2 or word.lower() in _FORMULA_WORD_STOPWORDS:
+            continue
+        tokens = _FORMULA_TOKEN_RE.findall(word)
+        if (
+            tokens
+            and "".join(f"{symbol}{count}" for symbol, count in tokens) == word
+            and all(symbol in ELEMENTS for symbol, _count in tokens)
+        ):
+            found.append(word)
+    return found
+
+
+def _refine_names_different_material(text: str, source_value: str) -> str | None:
+    """Return the newly named material when the text targets a different one.
+
+    Best-effort, DEV_MOCK only: explicit phrases first, then formula-like words,
+    then common material names. A lone element symbol ("replace Ti with Nb",
+    "add a sulfur vacancy") names a defect or dopant, not a new material, so
+    only words with two or more distinct symbols count — unless their elements
+    are already part of the current material.
+    """
+    lowered = text.lower()
+    if any(phrase in lowered for phrase in _DIFFERENT_MATERIAL_PHRASES):
+        return "a different material"
+    previous = source_value.strip().lower()
+    previous_symbols = {
+        symbol
+        for symbol, _count in _FORMULA_TOKEN_RE.findall(re.sub(r"\s+", "", previous))
+        if symbol in ELEMENTS
+    }
+    for word in _formula_words_in(text):
+        if word.lower() == previous:
+            continue
+        symbols = {
+            symbol for symbol, _count in _FORMULA_TOKEN_RE.findall(word) if symbol in ELEMENTS
+        }
+        if len(symbols) < 2 or symbols <= previous_symbols:
+            continue
+        return word
+    for name, formula in _MATERIAL_NAME_TO_FORMULA.items():
+        if name in lowered and formula.lower() != previous:
+            return name
+    return None
+
+
+def _find_op(ops: list[dict[str, Any]], kind: str) -> int | None:
+    for index, op in enumerate(ops):
+        if op.get("op") == kind:
+            return index
+    return None
+
+
+def _insert_defect(ops: list[dict[str, Any]], new_op: dict[str, Any]) -> None:
+    """Append a defect op ahead of any strain/perturb op (default op order)."""
+    _insert_before(ops, new_op, ("strain", "perturb"))
+
+
+def _insert_before(
+    ops: list[dict[str, Any]], new_op: dict[str, Any], before_kinds: tuple[str, ...]
+) -> None:
+    """Insert ``new_op`` before the first op of kind ``before_kinds`` (default order).
+
+    Keeps the AGENTS.md §4 op order (supercell, slab, defects, strain/perturb)
+    when an operation is appended to an intent that already has later-stage ops.
+    """
+    for index, op in enumerate(ops):
+        if op.get("op") in before_kinds:
+            ops.insert(index, new_op)
+            return
+    ops.append(new_op)
+
+
+def _supercell_label(op: dict[str, Any]) -> str:
+    scaling = op.get("scaling", [])
+    if scaling and isinstance(scaling[0], list):
+        return "matrix"
+    return "x".join(str(entry) for entry in scaling)
+
+
+def _strain_label(op: dict[str, Any]) -> str:
+    return "[" + ", ".join(f"{float(v):g}" for v in op.get("percent", [])) + "]"
+
+
+def _defect_params(
+    lowered: str,
+    keyword: str,
+    default_element: str | None,
+    after_word: str | None = None,
+) -> tuple[str | None, int]:
+    """Best-effort (element, count) for a defect mentioned with ``keyword``.
+
+    Looks at up to 40 characters before the keyword occurrence: a spelled-out
+    element name (longest match wins) or an element-symbol word, plus a digit or
+    count word for the amount. Anything unspecified falls back to the defaults.
+
+    ``after_word`` scopes the search to the first keyword occurrence *after*
+    that verb ("add" / "remove"), so combined requests like "remove the vacancy
+    and add a sulfur vacancy" parse each clause separately.
+    """
+    if after_word is not None:
+        anchor = lowered.find(after_word)
+        position = lowered.find(keyword, anchor) if anchor >= 0 else lowered.find(keyword)
+    else:
+        position = lowered.find(keyword)
+    window = lowered[max(0, position - 40) : position] if position >= 0 else ""
+    element = None
+    for name, symbol in sorted(_ELEMENT_NAMES.items(), key=lambda item: -len(item[0])):
+        if name in window:
+            element = symbol
+            break
+    if element is None:
+        tail = window.rstrip()
+        match = re.search(r"([A-Za-z]+)\s*$", tail)
+        if match:
+            element = _element_from_word(match.group(1))
+    if element is None:
+        element = default_element
+    count = 1
+    digit = re.search(r"\b(\d+)\b", window)
+    if digit:
+        count = int(digit.group(1))
+    else:
+        word = re.search(
+            r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\b", window
+        )
+        if word:
+            count = _REFINE_COUNT_WORDS.index(word.group(1)) + 1
+    return element, max(count, 1)
+
+
+def _cation_of(source_value: str) -> str | None:
+    """The element a dopant replaces: the first non-oxygen element of the formula."""
+    tokens = _FORMULA_TOKEN_RE.findall(re.sub(r"\s+", "", source_value))
+    symbols = [symbol for symbol, _count in tokens if symbol in ELEMENTS]
+    if not symbols:
+        return None
+    for symbol in symbols:
+        if symbol != "O":
+            return symbol
+    return symbols[0]
+
+
+def _mock_parse_substitute(
+    lowered: str, source_value: str
+) -> tuple[dict[str, Any], str] | None:
+    """Best-effort substitution op from "replace X with Y" / "dope with Y".
+
+    Returns ``(op, change note)`` or None when the request cannot be resolved.
+    """
+    match = _REFINE_SUBSTITUTE_RE.search(lowered)
+    if match:
+        from_el = _element_from_word(match.group(1))
+        to_el = _element_from_word(match.group(2))
+        segment = lowered[: match.start(2)]
+    else:
+        doped = _REFINE_DOPED_WITH_RE.search(lowered)
+        if doped is not None:
+            to_el = _element_from_word(doped.group(1))
+        elif "with" not in lowered and " by " not in lowered:
+            # "substitute 10% niobium" — amount first, no "with/by" phrase
+            amount_first = _REFINE_SUBSTITUTE_AMOUNT_RE.search(lowered)
+            to_el = _element_from_word(amount_first.group(1)) if amount_first else None
+        else:
+            to_el = None
+        from_el = None
+        segment = lowered
+    if from_el is None and to_el is not None:
+        from_el = _cation_of(source_value)
+    if from_el is None or to_el is None or from_el == to_el:
+        return None
+    percent = _REFINE_PERCENT_RE.search(segment)
+    if percent is None:
+        percent = _REFINE_PERCENT_RE.search(lowered)
+    op: dict[str, Any]
+    if percent is not None:
+        fraction = float(percent.group(1)) / 100.0
+        if not 0 < fraction <= 1:
+            return None
+        op = {"op": "substitute", "from_el": from_el, "to_el": to_el, "fraction": fraction}
+        note = f"added substitution {from_el}->{to_el} (fraction {fraction:g})"
+    else:
+        digit = re.search(r"\b(\d+)\b", segment)
+        count = int(digit.group(1)) if digit else 1
+        op = {"op": "substitute", "from_el": from_el, "to_el": to_el, "count": max(count, 1)}
+        note = f"added substitution {from_el}->{to_el} x{max(count, 1)}"
+    return op, note
+
+
+def _refine_clarifying(
+    previous_intent: Intent, question: str, confidence: float
+) -> Intent:
+    """The previous intent, kept intact, with a clarifying question attached.
+
+    Returning the previous intent (never a placeholder) means the client can keep
+    the session alive: the clarifying payload is answered, not built.
+    """
+    data = previous_intent.model_dump(mode="json")
+    data["clarifying_question"] = question
+    data["confidence"] = confidence
+    return Intent.model_validate(data)
+
+
+_DIFFERENT_MATERIAL_QUESTION = (
+    "That sounds like a different material — please start a new chat to build it."
+)
+_UNPARSEABLE_QUESTION = "I couldn't tell what to change — could you rephrase?"
+_INAPPLICABLE_QUESTION = "That change doesn't fit the current material — could you rephrase?"
+
+
+def _mock_refine(text: str, previous_intent: Intent) -> tuple[Intent, list[str]]:
+    """DEV_MOCK refinement (Task 5): deterministic, offline, best-effort.
+
+    Semantics (mirroring the "Refinement mode" prompt rules):
+    * a different material / new chat -> clarifying "start a new chat" (0.3);
+    * a new ``NxNxN`` supercell, strain or slab REPLACES the existing op of that
+      type (appended when there is none); unspecified slab parameters are kept;
+    * "add <defect>" APPENDS a vacancy / interstitial / substitution op;
+    * "remove <defect>" DELETES the matching ops;
+    * "reroll" changes nothing but reports ``"rerolled defect placement"`` (the
+      client mints a new seed; the backend never moves defect sites here);
+    * nothing applicable -> clarifying "could you rephrase?" (0.4);
+    * any applied change -> confidence 0.9.
+
+    Works on a deep copy (``model_dump``) of the previous intent, so the input is
+    never mutated; the final dict is re-validated as an :class:`Intent`. If the
+    requested change cannot apply (e.g. a supercell on a molecule), the result is
+    a clarifying question rather than an invalid intent.
+    """
+    lowered = text.lower()
+    source = previous_intent.source
+
+    other = _refine_names_different_material(text, source.value)
+    if other is not None:
+        log.info("mock refine: %r targets a different material", other)
+        return _refine_clarifying(previous_intent, _DIFFERENT_MATERIAL_QUESTION, 0.3), []
+
+    data = previous_intent.model_dump(mode="json")
+    ops: list[dict[str, Any]] = data["operations"]
+    changes: list[str] = []
+    is_molecule = data["source"]["kind"] == "molecule"
+
+    # --- supercell: replace or append ------------------------------------------
+    super_match = _REFINE_SUPERCELL_RE.search(text)
+    if super_match is not None and not is_molecule:
+        scaling = [int(super_match.group(i)) for i in (1, 2, 3)]
+        new_op: dict[str, Any] = {"op": "supercell", "scaling": scaling}
+        index = _find_op(ops, "supercell")
+        if index is None:
+            # default op order: supercell ahead of slab / defects / strain
+            _insert_before(
+                ops,
+                new_op,
+                ("slab", "substitute", "vacancy", "interstitial", "strain", "perturb"),
+            )
+            changes.append(f"supercell {'x'.join(str(s) for s in scaling)} added")
+        else:
+            old_label = _supercell_label(ops[index])
+            ops[index] = new_op
+            changes.append(
+                f"supercell {'x'.join(str(s) for s in scaling)} replaces {old_label}"
+            )
+
+    # --- strain: replace or append ----------------------------------------------
+    if "strain" in lowered and not is_molecule:
+        percent_match = _REFINE_PERCENT_RE.search(lowered)
+        value = float(percent_match.group(1)) if percent_match else 2.0
+        if "hydrostatic" in lowered or "isotropic" in lowered:
+            percent = [value, value, value]
+        elif "along c" in lowered or "along the c" in lowered:
+            percent = [0.0, 0.0, value]
+        else:
+            percent = [value, value, 0.0]
+        new_op = {"op": "strain", "percent": percent}
+        index = _find_op(ops, "strain")
+        if index is None:
+            ops.append(new_op)
+            changes.append(f"strain {_strain_label(new_op)} added")
+        else:
+            old_label = _strain_label(ops[index])
+            ops[index] = new_op
+            changes.append(f"strain {_strain_label(new_op)} replaces {old_label}")
+
+    # --- slab: replace or append (keep unspecified parameters) -------------------
+    if ("slab" in lowered or "surface" in lowered) and not is_molecule:
+        index = _find_op(ops, "slab")
+        if index is not None:
+            slab = dict(ops[index])
+            slab.pop("op", None)
+            action = "replaces the previous slab"
+        else:
+            slab = {"miller": [1, 0, 1], "min_thickness_ang": 12.0, "vacuum_ang": 15.0}
+            action = "added"
+        miller = (
+            _REFINE_MILLER_PAREN_RE.search(text)
+            or _REFINE_MILLER_CUE_RE.search(text)
+        )
+        if miller is not None:
+            slab["miller"] = [int(miller.group(i)) for i in (1, 2, 3)]
+        thickness = _REFINE_THICKNESS_RE.search(lowered)
+        if thickness is not None:
+            slab["min_thickness_ang"] = float(thickness.group(1))
+        vacuum = _REFINE_VACUUM_RE.search(lowered)
+        if vacuum is not None:
+            slab["vacuum_ang"] = float(vacuum.group(1))
+        new_op = {"op": "slab", **slab}
+        label = f"slab ({' '.join(str(i) for i in new_op['miller'])})"
+        if index is None:
+            # default op order: slab after supercell, ahead of defects / strain
+            _insert_before(
+                ops, new_op, ("substitute", "vacancy", "interstitial", "strain", "perturb")
+            )
+            changes.append(f"{label} {action}")
+        else:
+            ops[index] = new_op
+            changes.append(f"{label} {action}")
+
+    # --- remove: delete matching operations (before "add" so combined requests
+    # --- like "remove the vacancy and add a sulfur vacancy" apply in text order) --
+    if "remove" in lowered and "vacanc" in lowered:
+        element, _count = _defect_params(
+            lowered, "vacanc", default_element=None, after_word="remove"
+        )
+        kept = [
+            op
+            for op in ops
+            if not (
+                op.get("op") == "vacancy"
+                and (element is None or op.get("element") == element)
+            )
+        ]
+        removed = len(ops) - len(kept)
+        if removed:
+            ops[:] = kept
+            changes.append(
+                f"removed {removed} vacancy operation"
+                f"{'s' if removed > 1 else ''}"
+                + (f" ({element})" if element else "")
+            )
+
+    # --- add: append defect operations -------------------------------------------
+    if not is_molecule:
+        if "add" in lowered and "vacanc" in lowered:
+            element, count = _defect_params(
+                lowered, "vacanc", default_element="O", after_word="add"
+            )
+            _insert_defect(ops, {"op": "vacancy", "element": element, "count": count})
+            changes.append(f"added vacancy: {count} {element}")
+        if "add" in lowered and "interstiti" in lowered:
+            element, count = _defect_params(
+                lowered, "interstiti", default_element="Li", after_word="add"
+            )
+            _insert_defect(ops, {"op": "interstitial", "element": element, "count": count})
+            changes.append(f"added interstitial: {count} {element}")
+        # "replace X with Y" / "dope with Y" with or without a leading "add";
+        # never on a removal request
+        if "remove" not in lowered and (
+            "substitut" in lowered or "dop" in lowered or "replace" in lowered
+        ):
+            substitution = _mock_parse_substitute(lowered, source.value)
+            if substitution is not None:
+                _insert_defect(ops, substitution[0])
+                changes.append(substitution[1])
+
+    # --- reroll: intent unchanged, new seed is client-side ------------------------
+    if "reroll" in lowered:
+        changes.append("rerolled defect placement")
+
+    if not changes:
+        return _refine_clarifying(previous_intent, _UNPARSEABLE_QUESTION, 0.4), []
+
+    data["confidence"] = 0.9
+    data["clarifying_question"] = None
+    try:
+        return Intent.model_validate(data), changes
+    except ValidationError as exc:
+        log.warning("mock refine produced an invalid intent: %s", exc)
+        return _refine_clarifying(previous_intent, _INAPPLICABLE_QUESTION, 0.4), []
 
 
 # --------------------------------------------------------------------------------------
@@ -632,4 +1327,5 @@ __all__ = [
     "diagnostics_chat",
     "interpret",
     "narrate",
+    "refine",
 ]

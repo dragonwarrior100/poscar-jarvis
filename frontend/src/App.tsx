@@ -1,10 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { download, generate } from './api';
-import type { BuildResult } from './api';
+import {
+  BUILD_STAGES,
+  build,
+  download,
+  generate,
+  generateStream,
+  interpret,
+  refine,
+  refineStream,
+  stageLabel,
+} from './api';
+import type { BuildResult, Intent, StageTiming, StreamEvent } from './api';
 import AnalysisPanel from './components/AnalysisPanel';
 import HistoryPanel, { type HistoryEntry } from './components/HistoryPanel';
 import RawDrawer from './components/RawDrawer';
+import VoiceSettings from './components/VoiceSettings';
 import Viewer3D from './components/Viewer3D';
+import useSpeech from './hooks/useSpeech';
 import useVoice from './hooks/useVoice';
 
 // ---------------------------------------------------------------------------
@@ -13,12 +25,33 @@ import useVoice from './hooks/useVoice';
 
 const MUTE_KEY = 'poscar-jarvis:mute';
 const MAX_HISTORY = 50;
+const MAX_TRANSCRIPT = 30;
+/** How many transcript lines stay visible in the session strip. */
+const TRANSCRIPT_WINDOW = 6;
 const CLARIFYING_MIC_DELAY_MS = 500;
 const COPY_RESET_MS = 2000;
+
+/** One line of the chat transcript shown above the command bar. */
+interface TranscriptLine {
+  role: 'user' | 'jarvis' | 'note';
+  text: string;
+}
 
 /** History entry that also keeps the full build for one-click reload. */
 interface SessionEntry extends HistoryEntry {
   result: BuildResult;
+  /** Intent that produced this build; null when the parallel interpret call failed. */
+  intent: Intent | null;
+  /** BuildResult.seed — reused when the user refines from this build. */
+  seed: number | null;
+}
+
+/** Opaque per-chat id; groups history entries and ties refinements to a session. */
+function makeChatId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function readStoredMute(): boolean {
@@ -65,6 +98,14 @@ function extractClarifyingQuestion(message: string): string | null {
     if (after && !/^null\b/i.test(after)) return after;
   }
   return null;
+}
+
+/**
+ * True when the error is a fetch/stream abort (Task 8 CANCEL): the browser
+ * rejects an aborted fetch with a DOMException named 'AbortError'.
+ */
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +215,43 @@ function CodeIcon({ className = '' }: { className?: string }) {
   );
 }
 
+function UndoIcon({ className = '' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <polyline points="1 4 1 10 7 10" />
+      <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+    </svg>
+  );
+}
+
+function NewChatIcon({ className = '' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+      <line x1="12" y1="7" x2="12" y2="13" />
+      <line x1="9" y1="10" x2="15" y2="10" />
+    </svg>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
@@ -191,6 +269,26 @@ function App() {
   const [rawOpen, setRawOpen] = useState(false);
   const [mute, setMute] = useState<boolean>(() => readStoredMute());
 
+  // --- Chat session state (Task 6) ------------------------------------------
+  // The current chat's intent lineage. `currentIntent` non-null means the next
+  // request is a refinement (POST /api/refine); null means a fresh chat
+  // (POST /api/generate). `versions` holds every build of this chat, oldest
+  // first, and `versionIndex` points at the one being displayed.
+  const [currentIntent, setCurrentIntent] = useState<Intent | null>(null);
+  const [currentSeed, setCurrentSeed] = useState<number | null>(null);
+  const [versions, setVersions] = useState<BuildResult[]>([]);
+  const [versionIndex, setVersionIndex] = useState(0);
+  const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
+  const [chatId, setChatId] = useState<string | null>(null);
+
+  // --- Build progress (Task 8) ------------------------------------------------
+  // One checklist row per streamed/simulated stage, in arrival order; the
+  // last row is the in-flight stage. `buildStage` mirrors it for the header.
+  const [buildStages, setBuildStages] = useState<StageTiming[]>([]);
+  const [buildStage, setBuildStage] = useState<string | null>(null);
+  /** Aborts the in-flight stream / fallback request (CANCEL button). */
+  const abortRef = useRef<AbortController | null>(null);
+
   // --- Transient UI state --------------------------------------------------
   const [downloading, setDownloading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -199,40 +297,22 @@ function App() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   /** Synchronous in-flight guard: a mic-finalize and an Enter press must not double-build. */
   const inFlightRef = useRef(false);
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
-  // --- Voice output (speechSynthesis) --------------------------------------
-  // Warm the voice list once; some browsers populate it asynchronously.
-  useEffect(() => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const synth = window.speechSynthesis;
-    const warm = () => {
-      synth.getVoices();
-    };
-    warm();
-    synth.addEventListener('voiceschanged', warm);
-    return () => {
-      synth.removeEventListener('voiceschanged', warm);
-      synth.cancel();
-    };
-  }, []);
-
-  const speak = useCallback(
-    (message: string) => {
-      if (mute || !message) return;
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-      const synth = window.speechSynthesis;
-      synth.cancel();
-      const utterance = new SpeechSynthesisUtterance(message);
-      const voice = synth
-        .getVoices()
-        .find((v) => v.lang && v.lang.toLowerCase().startsWith('en'));
-      if (voice) utterance.voice = voice;
-      utterance.lang = voice?.lang ?? 'en-US';
-      utterance.rate = 1.05;
-      synth.speak(utterance);
-    },
-    [mute],
-  );
+  // --- Voice output (speechSynthesis, Task 9) --------------------------------
+  // useSpeech loads the voice list (async voiceschanged), picks the default
+  // voice by priority, and persists voice / rate / pitch in localStorage.
+  const {
+    supported: speechSupported,
+    voices: speechVoices,
+    voiceURI,
+    selectVoice,
+    rate: speechRate,
+    setRate: setSpeechRate,
+    pitch: speechPitch,
+    setPitch: setSpeechPitch,
+    speak,
+  } = useSpeech({ muted: mute });
 
   const toggleMute = useCallback(() => {
     setMute((prev) => {
@@ -253,7 +333,86 @@ function App() {
     onFinal: (finalText) => submitRef.current(finalText),
   });
 
-  // --- Submit pipeline ------------------------------------------------------
+  // --- Chat transcript --------------------------------------------------------
+  const pushTranscript = useCallback((role: TranscriptLine['role'], line: string) => {
+    setTranscript((prev) => [...prev, { role, text: line }].slice(-MAX_TRANSCRIPT));
+  }, []);
+
+  // Keep the newest exchange in view when the transcript grows.
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [transcript]);
+
+  // --- Submit pipeline (Task 8: streamed, cancellable, with fallback) --------
+  // With an active chat (currentIntent set) a request is a refinement:
+  // /api/refine/stream refines and builds with live stage events. Without one
+  // it starts a new chat: /api/generate/stream builds while /api/interpret
+  // runs in parallel just to capture the intent for later refinements (the
+  // stream's done event carries only the BuildResult). If the stream fails,
+  // the same work is retried on the non-streaming endpoints while a timed
+  // simulated stage sequence keeps the HUD alive.
+
+  /** Show, speak and (in voice mode) re-open the mic for a clarifying question. */
+  const askClarifying = useCallback(
+    (question: string) => {
+      setClarifying(question);
+      pushTranscript('jarvis', question);
+      speak(question);
+      if (supported) {
+        clarifyingTimer.current = window.setTimeout(() => {
+          clarifyingTimer.current = null;
+          start();
+        }, CLARIFYING_MIC_DELAY_MS);
+      }
+    },
+    [pushTranscript, speak, start, supported],
+  );
+
+  /** Commit a finished build: versions, history, transcript, narration. */
+  const applyBuild = useCallback(
+    (built: BuildResult, intent: Intent | null, request: string, freshChat: boolean) => {
+      const cid = freshChat ? makeChatId() : chatId ?? makeChatId();
+      // Viewing an older version and refining drops the superseded branch
+      // (standard undo/redo semantics); a fresh chat starts at v1.
+      const branch = freshChat ? [] : versions.slice(0, versionIndex + 1);
+      const nextVersions = [...branch, built];
+      setCurrentIntent(intent);
+      setCurrentSeed(built.seed);
+      setChatId(cid);
+      setVersions(nextVersions);
+      setVersionIndex(nextVersions.length - 1);
+      setResult(built);
+      setAssumptions(built.assumptions);
+      setSelectedJobId(built.job_id);
+      setHistory((prev) =>
+        [
+          {
+            jobId: built.job_id,
+            chatId: cid,
+            formula: built.formula,
+            request,
+            nsites: built.nsites,
+            createdAt: Date.now(),
+            result: built,
+            intent,
+            seed: built.seed,
+          },
+          ...prev,
+        ].slice(0, MAX_HISTORY),
+      );
+      pushTranscript('jarvis', built.narration);
+      setText('');
+      speak(built.narration);
+    },
+    [chatId, pushTranscript, speak, versionIndex, versions],
+  );
+
+  /** CANCEL (Task 8): abort the in-flight request; the HUD closes via the
+   *  AbortError path in submit's catch. */
+  const cancelBuild = useCallback(() => {
+    abortRef.current?.abort();
+  }, []);
+
   const submit = useCallback(
     async (raw: string) => {
       const request = raw.trim();
@@ -265,50 +424,171 @@ function App() {
         window.clearTimeout(clarifyingTimer.current);
         clarifyingTimer.current = null;
       }
+      // Fresh progress checklist and abort handle per build (Task 8).
+      setBuildStages([]);
+      setBuildStage(null);
+      const controller = new AbortController();
+      abortRef.current = controller;
       setLoading(true);
+      pushTranscript('user', request);
+
+      // A frame's elapsed_ms is the time spent in the *previous* stage, so
+      // attach it to the last checklist row before appending the new stage.
+      const onStreamEvent = (event: StreamEvent) => {
+        if (event.stage === 'done') {
+          // 'done' carries the duration of writing_poscar.
+          setBuildStages((prev) =>
+            prev.length === 0
+              ? prev
+              : [...prev.slice(0, -1), { ...prev[prev.length - 1], elapsed_ms: event.elapsed_ms }],
+          );
+          return;
+        }
+        if (event.stage === 'error') return;
+        setBuildStage(event.stage);
+        setBuildStages((prev) => {
+          const rows =
+            prev.length === 0
+              ? []
+              : [...prev.slice(0, -1), { ...prev[prev.length - 1], elapsed_ms: event.elapsed_ms }];
+          return [...rows, { stage: event.stage, elapsed_ms: 0 }];
+        });
+      };
+
       try {
-        const built = await generate(request);
-        setResult(built);
-        setAssumptions(built.assumptions);
-        setSelectedJobId(built.job_id);
-        setHistory((prev) =>
-          [
-            {
-              jobId: built.job_id,
-              formula: built.formula,
+        let built: BuildResult;
+        let intent: Intent | null;
+        let freshChat = false;
+        if (currentIntent) {
+          // --- Refinement: streamed refine + build, with a parallel best-effort
+          // /api/refine call to capture the updated intent and change notes
+          // for the transcript (the stream carries only the BuildResult).
+          const [builtResult, refined] = await Promise.all([
+            refineStream(
               request,
-              nsites: built.nsites,
-              createdAt: Date.now(),
-              result: built,
-            },
-            ...prev,
-          ].slice(0, MAX_HISTORY),
-        );
-        setText('');
-        speak(built.narration);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        const question = extractClarifyingQuestion(message);
-        if (question) {
-          // Ambiguous request: speak the question, show it, reopen the mic.
-          setClarifying(question);
-          speak(question);
-          if (supported) {
-            clarifyingTimer.current = window.setTimeout(() => {
-              clarifyingTimer.current = null;
-              start();
-            }, CLARIFYING_MIC_DELAY_MS);
+              currentIntent,
+              currentSeed ?? undefined,
+              onStreamEvent,
+              controller.signal,
+            ),
+            refine(request, currentIntent, currentSeed ?? undefined, controller.signal).catch(
+              () => null,
+            ),
+          ]);
+          if (refined && refined.clarifying_question) {
+            // The refinement could not be applied (different material,
+            // unparseable request…). Ask instead of building; the chat stays
+            // active so the user can rephrase.
+            askClarifying(refined.clarifying_question);
+            return;
           }
+          intent = refined ? refined.intent : null;
+          for (const change of refined?.changes ?? []) pushTranscript('note', `▸ ${change}`);
+          built = builtResult;
         } else {
-          setError(message);
+          // --- Fresh chat: streamed generate + parallel intent capture ---
+          freshChat = true;
+          const [builtResult, interpretation] = await Promise.all([
+            generateStream(request, undefined, onStreamEvent, controller.signal),
+            // Best effort only: if it fails, the chat simply stays intent-less
+            // and the next request starts another fresh generate.
+            interpret(request, controller.signal).catch(() => null),
+          ]);
+          built = builtResult;
+          intent =
+            interpretation && interpretation.clarifying_question === null
+              ? interpretation.intent
+              : null;
+        }
+        applyBuild(built, intent, request, freshChat);
+        return;
+      } catch (streamErr) {
+        if (isAbortError(streamErr)) {
+          // CANCEL: not an error — just stop. The request text stays in the
+          // input so the user can edit and resubmit.
+          pushTranscript('note', '▸ build cancelled');
+          return;
+        }
+        const streamMessage = streamErr instanceof Error ? streamErr.message : String(streamErr);
+        const question = extractClarifyingQuestion(streamMessage);
+        if (question) {
+          // Ambiguity arrives as a stream `error` frame — ask, don't fall back.
+          askClarifying(question);
+          return;
+        }
+        // --- Task 8 fallback: the stream failed (endpoint missing, proxy
+        // buffering, mid-stream error). Retry the non-streaming endpoints
+        // while a timed simulated stage sequence advances the HUD.
+        const sim = { timer: null as number | null };
+        const runSimStage = (i: number) => {
+          if (i >= BUILD_STAGES.length) return;
+          const stage = BUILD_STAGES[i];
+          const wait = 350 + Math.round(Math.random() * 400);
+          setBuildStage(stage);
+          setBuildStages((prev) => [...prev, { stage, elapsed_ms: 0 }]);
+          sim.timer = window.setTimeout(() => {
+            setBuildStages((prev) =>
+              prev.length === 0
+                ? prev
+                : [...prev.slice(0, -1), { ...prev[prev.length - 1], elapsed_ms: wait }],
+            );
+            runSimStage(i + 1);
+          }, wait);
+        };
+        setBuildStages([]);
+        runSimStage(0);
+        try {
+          let built: BuildResult;
+          let intent: Intent | null;
+          let freshChat = false;
+          if (currentIntent) {
+            const refined = await refine(
+              request,
+              currentIntent,
+              currentSeed ?? undefined,
+              controller.signal,
+            );
+            if (refined.clarifying_question) {
+              askClarifying(refined.clarifying_question);
+              return;
+            }
+            intent = refined.intent;
+            for (const change of refined.changes) pushTranscript('note', `▸ ${change}`);
+            // Reuse the session seed so random choices stay reproducible.
+            built = await build(intent, currentSeed ?? undefined, controller.signal);
+          } else {
+            freshChat = true;
+            const [builtResult, interpretation] = await Promise.all([
+              generate(request, undefined, controller.signal),
+              interpret(request, controller.signal).catch(() => null),
+            ]);
+            built = builtResult;
+            intent =
+              interpretation && interpretation.clarifying_question === null
+                ? interpretation.intent
+                : null;
+          }
+          applyBuild(built, intent, request, freshChat);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const retryQuestion = extractClarifyingQuestion(message);
+          if (retryQuestion) {
+            askClarifying(retryQuestion);
+          } else {
+            setError(message);
+            pushTranscript('jarvis', `Build failed: ${message}`);
+          }
+        } finally {
+          if (sim.timer !== null) window.clearTimeout(sim.timer);
         }
       } finally {
         inFlightRef.current = false;
+        abortRef.current = null;
         setLoading(false);
         inputRef.current?.focus();
       }
     },
-    [speak, supported, start],
+    [applyBuild, askClarifying, currentIntent, currentSeed, pushTranscript],
   );
   submitRef.current = submit;
 
@@ -319,14 +599,28 @@ function App() {
   };
 
   // --- History ---------------------------------------------------------------
+  // Selecting a history entry reloads that build AND restores its chat context
+  // (intent, seed, versions) so a follow-up refinement applies to the right
+  // session instead of whatever was on screen.
   const selectHistory = useCallback(
     (jobId: string) => {
       const entry = history.find((h) => h.jobId === jobId);
       if (!entry) return;
+      // Rebuild that chat's version list from the log (history is newest-first).
+      const chatVersions = history
+        .filter((h) => h.chatId === entry.chatId)
+        .reverse()
+        .map((h) => h.result);
+      const idx = chatVersions.findIndex((v) => v.job_id === jobId);
       setSelectedJobId(jobId);
       setResult(entry.result);
       setAssumptions(entry.result.assumptions);
       setText(entry.request);
+      setChatId(entry.chatId);
+      setCurrentIntent(entry.intent);
+      setCurrentSeed(entry.seed);
+      setVersions(chatVersions);
+      setVersionIndex(Math.max(0, idx));
       setError(null);
       setClarifying(null);
     },
@@ -338,6 +632,46 @@ function App() {
     // Keep the currently displayed build, just deselect the list.
     setSelectedJobId(null);
   }, []);
+
+  // --- Chat session controls (Task 6) ------------------------------------------
+  /** NEW CHAT: drop the session (intent, versions, transcript); keep history. */
+  const startNewChat = useCallback(() => {
+    if (clarifyingTimer.current !== null) {
+      window.clearTimeout(clarifyingTimer.current);
+      clarifyingTimer.current = null;
+    }
+    setCurrentIntent(null);
+    setCurrentSeed(null);
+    setVersions([]);
+    setVersionIndex(0);
+    setTranscript([]);
+    setChatId(null);
+    setResult(null);
+    setAssumptions([]);
+    setSelectedJobId(null);
+    setClarifying(null);
+    setError(null);
+    inputRef.current?.focus();
+  }, []);
+
+  /** Load an earlier version of the current chat (v1…vN chips, Undo). */
+  const loadVersion = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= versions.length) return;
+      const version = versions[index];
+      setVersionIndex(index);
+      setResult(version);
+      setAssumptions(version.assumptions);
+      setSelectedJobId(version.job_id);
+      setError(null);
+      setClarifying(null);
+    },
+    [versions],
+  );
+
+  const undo = useCallback(() => {
+    loadVersion(versionIndex - 1);
+  }, [loadVersion, versionIndex]);
 
   // --- Top-right actions ------------------------------------------------------
   const handleDownload = async () => {
@@ -377,13 +711,20 @@ function App() {
     () => () => {
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
       if (clarifyingTimer.current !== null) window.clearTimeout(clarifyingTimer.current);
+      abortRef.current?.abort();
     },
     [],
   );
 
   // --- Derived ------------------------------------------------------------------
   const ringScale = 1 + Math.max(0, Math.min(1, level)) * 0.9;
-  const status = loading ? 'BUILDING…' : result ? `JOB ${result.job_id}` : 'IDLE';
+  const status = loading
+    ? buildStage
+      ? `BUILDING · ${stageLabel(buildStage).toUpperCase()}`
+      : 'BUILDING…'
+    : result
+      ? `JOB ${result.job_id}`
+      : 'IDLE';
 
   return (
     <div className="relative flex min-h-screen flex-col bg-neutral-950 text-neutral-100 lg:h-screen lg:overflow-hidden">
@@ -400,22 +741,34 @@ function App() {
         <p className="hidden font-mono text-[11px] uppercase tracking-[0.3em] text-neutral-600 md:block">
           materials · on · demand
         </p>
-        <p
-          className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.25em] text-neutral-400"
-          aria-live="polite"
-        >
-          <span
-            aria-hidden="true"
-            className={`h-2 w-2 rounded-full ${
-              loading
-                ? 'animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]'
-                : result
-                  ? 'bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]'
-                  : 'bg-neutral-600'
-            }`}
-          />
-          {status}
-        </p>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={startNewChat}
+            disabled={!chatId && versions.length === 0 && transcript.length === 0}
+            title="Start a new chat — keeps the build history"
+            className="flex shrink-0 items-center gap-1.5 rounded border border-cyan-400/60 bg-cyan-400/10 px-3 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.2em] text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.18)] transition-colors hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:border-neutral-700 disabled:bg-neutral-900/60 disabled:text-neutral-500 disabled:shadow-none"
+          >
+            <NewChatIcon className="h-3.5 w-3.5" />
+            NEW CHAT
+          </button>
+          <p
+            className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.25em] text-neutral-400"
+            aria-live="polite"
+          >
+            <span
+              aria-hidden="true"
+              className={`h-2 w-2 rounded-full ${
+                loading
+                  ? 'animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]'
+                  : result
+                    ? 'bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]'
+                    : 'bg-neutral-600'
+              }`}
+            />
+            {status}
+          </p>
+        </div>
       </header>
 
       {/* ------------------------------------------------------------------ */}
@@ -439,6 +792,8 @@ function App() {
               cif={result?.cif ?? null}
               formula={result?.formula ?? null}
               loading={loading}
+              loadingStages={buildStages}
+              onCancel={cancelBuild}
             />
 
             {/* Top-right floating actions */}
@@ -525,6 +880,87 @@ function App() {
             </div>
           )}
 
+          {/* Session strip: version chips + undo (Task 6) */}
+          {versions.length > 0 && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-neutral-800 bg-neutral-950/60 px-4 py-2">
+              <span
+                aria-hidden="true"
+                className="font-mono text-[10px] uppercase tracking-[0.25em] text-neutral-600"
+              >
+                Versions
+              </span>
+              <div
+                role="group"
+                aria-label="Build versions in this chat"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {versions.map((version, i) => {
+                  const active = i === versionIndex;
+                  return (
+                    <button
+                      key={version.job_id}
+                      type="button"
+                      onClick={() => loadVersion(i)}
+                      aria-current={active ? 'true' : undefined}
+                      aria-label={`Load version ${i + 1} of ${versions.length}`}
+                      title={version.formula}
+                      className={`rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
+                        active
+                          ? 'border-cyan-400/60 bg-cyan-400/10 text-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.2)]'
+                          : 'border-neutral-700 bg-neutral-900/50 text-neutral-500 hover:border-neutral-500 hover:text-neutral-300'
+                      }`}
+                    >
+                      v{i + 1}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={undo}
+                disabled={versionIndex === 0}
+                className="flex items-center gap-1 rounded border border-neutral-700 bg-neutral-900/50 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-widest text-neutral-400 transition-colors hover:border-neutral-500 hover:text-neutral-200 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <UndoIcon className="h-3 w-3" />
+                Undo
+              </button>
+            </div>
+          )}
+
+          {/* Chat transcript: the last few user/JARVIS exchanges */}
+          {transcript.length > 0 && (
+            <div
+              role="log"
+              aria-label="Chat transcript"
+              className="max-h-24 space-y-0.5 overflow-y-auto border-t border-neutral-800 bg-neutral-950/60 px-4 py-2 font-mono text-[11px] leading-relaxed"
+            >
+              {transcript.slice(-TRANSCRIPT_WINDOW).map((line, i) => {
+                const absoluteIndex = Math.max(0, transcript.length - TRANSCRIPT_WINDOW) + i;
+                return (
+                  <p
+                    key={absoluteIndex}
+                    className="whitespace-pre-wrap break-words"
+                  >
+                    {line.role === 'user' && (
+                      <>
+                        <span className="text-neutral-500">you ❯ </span>
+                        <span className="text-neutral-300">{line.text}</span>
+                      </>
+                    )}
+                    {line.role === 'jarvis' && (
+                      <>
+                        <span className="text-cyan-400/80">jarvis ❯ </span>
+                        <span className="text-cyan-200/80">{line.text}</span>
+                      </>
+                    )}
+                    {line.role === 'note' && <span className="text-neutral-500">{line.text}</span>}
+                  </p>
+                );
+              })}
+              <div ref={transcriptEndRef} />
+            </div>
+          )}
+
           {/* Command bar */}
           <div className="border-t border-neutral-800 bg-neutral-950/80 px-4 py-3 backdrop-blur">
             <form onSubmit={handleSubmit} className="flex items-center gap-3">
@@ -543,7 +979,9 @@ function App() {
                 placeholder={
                   listening
                     ? 'Listening…'
-                    : 'e.g. a 3×3×1 supercell of anatase TiO2 with one oxygen vacancy'
+                    : currentIntent
+                      ? 'refine it — e.g. "make it 4x4x1" or "add a sulfur vacancy"'
+                      : 'e.g. a 3×3×1 supercell of anatase TiO2 with one oxygen vacancy'
                 }
                 aria-label="Structure request"
                 autoFocus
@@ -553,13 +991,25 @@ function App() {
                     : 'border-neutral-700 text-neutral-100 focus:border-cyan-400/70 focus:shadow-[0_0_14px_rgba(34,211,238,0.15)]'
                 }`}
               />
-              <button
-                type="submit"
-                disabled={loading || !text.trim()}
-                className="shrink-0 rounded-full border border-cyan-400/60 bg-cyan-400/10 px-4 py-2.5 font-mono text-xs font-semibold uppercase tracking-widest text-cyan-200 transition-colors hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:border-neutral-700 disabled:bg-neutral-900/60 disabled:text-neutral-500"
-              >
-                {loading ? 'Building…' : 'Build'}
-              </button>
+              {loading ? (
+                <button
+                  type="button"
+                  onClick={cancelBuild}
+                  aria-label="Cancel the in-flight build"
+                  title="Abort the current request"
+                  className="shrink-0 rounded-full border border-amber-400/60 bg-amber-400/10 px-4 py-2.5 font-mono text-xs font-semibold uppercase tracking-widest text-amber-300 transition-colors hover:bg-amber-400/20"
+                >
+                  Cancel
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!text.trim()}
+                  className="shrink-0 rounded-full border border-cyan-400/60 bg-cyan-400/10 px-4 py-2.5 font-mono text-xs font-semibold uppercase tracking-widest text-cyan-200 transition-colors hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:border-neutral-700 disabled:bg-neutral-900/60 disabled:text-neutral-500"
+                >
+                  Build
+                </button>
+              )}
               <button
                 type="button"
                 onClick={toggleMute}
@@ -574,6 +1024,17 @@ function App() {
               >
                 <VolumeIcon muted={mute} className="h-4 w-4" />
               </button>
+              <VoiceSettings
+                supported={speechSupported}
+                voices={speechVoices}
+                voiceURI={voiceURI}
+                onVoiceChange={selectVoice}
+                rate={speechRate}
+                onRateChange={setSpeechRate}
+                pitch={speechPitch}
+                onPitchChange={setSpeechPitch}
+                onTest={() => speak('Voice check. Structure ready.')}
+              />
               {supported && (
                 <button
                   type="button"
