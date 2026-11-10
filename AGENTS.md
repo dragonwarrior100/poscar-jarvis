@@ -295,3 +295,15 @@ The project lives at `~/poscar-jarvis`.
 - Deploy loop (the user runs these in Windows, since this environment has no docker/kubectl):
   build image, push, `kubectl apply -f k8s/`, open `/api/diagnostics`, report results back.
   After every phase that changes backend behavior, tell the user the exact commands to redeploy.
+
+---
+
+## 14. Structure engine v2 (tasks 10 to 22)
+Read SPEC_STRUCTURES_V2.md before working on tasks/task10.md onward.
+- No per-material numbers in Python. Materials knowledge lives in backend/app/data/*.yaml.
+- Layers are found by bonding (dimensionality analysis), never by clustering atom heights. Vacuum is measured along the layer normal in Angstrom and can never exceed the cell height along that normal.
+- Every constructor returns (Structure, facts, assumptions). Facts are MEASURED from the final structure. The LLM intent is never a source of facts.
+- Every constructor ships with golden tests (reference values are in the task) and mutation tests (corrupt a good structure; the checker must fire the specific code).
+- Any new import must be declared in backend/pyproject.toml.
+- Never loosen or delete a golden test without asking the user.
+- Random choices are seeded; the seed is recorded in the result and in the POSCAR comment line.
