@@ -9,3 +9,6 @@ Read SPEC section 4 (alloys). Create backend/app/alloy.py.
 Acceptance tests: 50/50 Mo/W on a 4x4 MoS2 monolayer cell gives exactly 8 and 8 cations; SQS first-shell Warren-Cowley parameter is closer to zero than the average of 50 random structures; same seed and inputs give identical output; a 5-species equiatomic request on 12 sites returns the clarifying question with valid sizes; the batch zip has N files with unique seeds and a manifest row each.
 
 Standard footer: do not loosen or delete golden tests; if one fails, stop and tell the user. Run: cd backend && DEV_MOCK=1 ../.venv/bin/pytest -q (and cd frontend && npm run build for UI tasks). Any new dependency goes in backend/pyproject.toml. Report files changed, test count, and the output.
+
+## Cell size default
+When no supercell is given: random mode uses the smallest cell where the composition is exactly achievable; SQS uses at least 32 sites on the alloyed sublattice and batch-statistics runs at least 64. Tell the user that small cells limit how random the alloy can be. Report the chosen size.

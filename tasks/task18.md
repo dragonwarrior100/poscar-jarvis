@@ -6,3 +6,6 @@
 Acceptance tests: O2 above graphene gives N distinct candidates, all with clearance at least the threshold; O2 bond length equals the library value within 0.01 A in every candidate; the same seed gives the same candidates; a deliberately buried placement fires E001; coverage 1 per 4x4 gives the right supercell.
 
 Standard footer: do not loosen or delete golden tests; if one fails, stop and tell the user. Run: cd backend && DEV_MOCK=1 ../.venv/bin/pytest -q (and cd frontend && npm run build for UI tasks). Any new dependency goes in backend/pyproject.toml. Report files changed, test count, and the output.
+
+## Cell size default
+When no supercell is given, use the smallest cell with molecule-to-own-image distance at least 5 A (point defects and single adsorbates: 10 A), reduced and not skewed. Report the choice. A single S vacancy in MoS2 must pick 4x4 (48 atoms).

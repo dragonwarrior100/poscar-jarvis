@@ -134,3 +134,6 @@ and make the build job `needs: test`, so an image with a missing dependency is n
 
 ## 11. Build order
 10 measuring, 11 extraction, 12 checker v2, 13 schema v2, then in any order 14 families, 15 ribbons, 16 heterostructures, 17 substrates, 18 molecules, 20 alloys; 19 intercalation needs 16 and 18; 21 UI needs the backend tasks it exposes; 22 final golden and eval sweep. Every task adds its own golden and mutation tests.
+
+## 12. Default cell size rule (when the user gives no size)
+Generate candidate cells smallest-first by atom count. Each must satisfy every hard constraint for the construction: matching strain at or below the limit; molecule or intercalant image distance at least 5 A; point defect or single adsorbate image distance at least 10 A; composition exactly achievable; in-plane angle between 30 and 150 degrees using an LLL-reduced cell (ties: least skewed). For strain use two tiers: the smallest cell with every component at 2 percent or below if one exists within 200 atoms (default cap, user can raise, hard cap 400), else the smallest under the limit, else ask. Always report the chosen cell and the alternatives passed over. User overrides: "smallest possible", "minimal strain", "at most N atoms", "at least NxM".
