@@ -18,7 +18,10 @@ Checks (AGENTS.md §7):
   warning above ``warn_above`` (default 500);
 * cell — non-positive volume and any lattice vector shorter than
   ``MIN_LATTICE_VECTOR_ANG`` (1 Å) are hard errors;
-* slabs — the vacuum gap along c must reach the requested value;
+* slabs — the vacuum gap along the slab normal (the ``c*`` direction for
+  the slabs this app builds) is measured as the largest *periodic* gap
+  (:func:`app.geom.measure_vacuum`, wrap-around included), and must reach
+  the requested value;
 * oxidation states — the pymatgen charge-neutrality guess is appended as
   an *info-only* string, never an error.
 
@@ -50,7 +53,11 @@ Failure modes
   solution (or elements pymatgen cannot guess) get an explicit "no guess"
   info string instead of a crash.
 * The slab vacuum comparison carries a 1e-6 Å tolerance so a slab built with
-  *exactly* the requested vacuum does not fail on float noise.
+  *exactly* the requested vacuum does not fail on float noise. The vacuum is
+  the largest periodic gap along ``c*`` (wrap-around included), measured by
+  the geom package — for a slab centred in its cell this equals the classic
+  ``c - extent``, but it is also correct for non-orthogonal slab cells and
+  can never report more than the cell height along the normal.
 * The sparse-contact (``ratio > 1.5``) warning fires for legitimately sparse
   cells too (a lone atom in a big box, a stretched layer); it is advisory
   only, never blocking.
@@ -65,6 +72,8 @@ from typing import Any, Optional
 import numpy as np
 from pymatgen.core import Composition, Structure
 from pymatgen.io.vasp import Poscar
+
+from app.geom.vacuum import c_star_normal, measure_vacuum
 
 try:  # optional at import time so /healthz stays alive without it
     from pymatgen.core.molecule_structure_comparator import CovalentRadius
@@ -208,18 +217,6 @@ def _ratio_contact_description(
     )
 
 
-def _vacuum_gap_along_c(structure: Structure) -> float:
-    """Vacuum gap along c, defined as ``lattice.c - (max_z - min_z)`` in Å.
-
-    The extent uses Cartesian z of every site (AGENTS.md §7's definition).
-    For a bulk structure with atoms spanning the full cell this is ≤ 0,
-    which is correct: there is no vacuum.
-    """
-    z = structure.cart_coords[:, 2]
-    extent = float(z.max() - z.min()) if z.size else 0.0
-    return float(structure.lattice.c) - extent
-
-
 def _oxi_state_guess_info(structure: Structure) -> str:
     """Info-only string with pymatgen's charge-neutrality guess.
 
@@ -356,8 +353,12 @@ def validate_structure(
         )
 
     # --- slab vacuum ---
+    # Measured as the largest periodic gap along c* (the slab normal for
+    # every slab this app cuts): wrap-around included, never larger than
+    # the cell height along the normal (task 10 replaced the old
+    # Cartesian-z extent with this).
     if slab_vacuum_ang is not None:
-        gap = _vacuum_gap_along_c(structure)
+        gap = measure_vacuum(structure, c_star_normal(structure.lattice))
         if gap + _VACUUM_TOL_ANG < slab_vacuum_ang:
             raise ValueError(
                 f"slab vacuum along c is {gap:.3f} Å, below the requested "
