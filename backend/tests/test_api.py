@@ -46,6 +46,14 @@ def test_generate_anatase_supercell_vacancy():
     assert data["nsites"] == 107
     assert data["assumptions"]
 
+def test_generate_anatase_assumptions_are_not_duplicated():
+    r = client.post("/api/generate", json={"text": "3x3x1 supercell of anatase TiO2 with one oxygen vacancy"})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["assumptions"]
+    assert len(data["assumptions"]) == len(set(data["assumptions"]))
+    assert len(data["warnings"]) == len(set(data["warnings"]))
+
 def test_nonsense_fails_cleanly():
     r = client.post("/api/generate", json={"text": "asdfghjkl nonsense"})
     assert r.status_code != 200

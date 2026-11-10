@@ -317,6 +317,11 @@ def _build_summary(intent: Intent, out, spacegroup) -> str:
     return ". ".join(parts)
 
 
+def _dedupe_preserve_order(items):
+    """Remove duplicates while preserving order."""
+    return list(dict.fromkeys(items))
+
+
 def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
     structure = out.structure
     spacegroup = _spacegroup_of(structure, intent)
@@ -371,8 +376,8 @@ def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
         spacegroup=spacegroup,
         lattice=lattice,
         mp_id=out.mp_id,
-        assumptions=list(intent.assumptions) + list(out.assumptions),
-        warnings=list(out.warnings),
+        assumptions=_dedupe_preserve_order(out.assumptions),
+        warnings=_dedupe_preserve_order(out.warnings),
         narration=narration,
         cif=cif,
         seed=seed_used,
