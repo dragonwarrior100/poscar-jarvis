@@ -58,7 +58,7 @@ Each component carries its own `periodic: [a, b, c]` flags, and the cell must ha
       {"between": ["sub","g"], "gap_A": 3.3, "shift_frac": [0,0], "twist_deg": 0},
       {"between": ["g","m"], "gap_A": "auto", "shift_frac": "search", "twist_deg": 0}
     ],
-    "match": {"max_strain_pct": 3, "max_atoms": 400, "strain_on": ["g"]},
+    "match": {"max_strain_pct": 5, "max_atoms": 400, "strain_on": ["g"]},
     "vacuum_A": 20
   },
   "placements": [{"component": "o2", "into": {"interface": ["g","m"]}, "coverage": {"per_cell": 1}, "candidates": 5}],
