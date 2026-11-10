@@ -1,0 +1,23 @@
+[project]
+name = "poscar-jarvis"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "pydantic>=2.7",
+  "httpx>=0.27",
+  "boto3>=1.34",
+  "pymatgen>=2024.6",
+  "mp-api>=0.41",
+  "ase>=3.23",
+  "spglib>=2.5",
+  "python-multipart>=0.0.9",
+  "pyyaml>=6.0",
+]
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"

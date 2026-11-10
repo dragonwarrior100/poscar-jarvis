@@ -1,0 +1,36 @@
+# Eval job for Phase 4 assessment (AGENTS.md §11).
+# Runs python -m app.eval inside the cluster container image.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: poscar-jarvis-eval
+  labels:
+    app: poscar-jarvis
+    phase: 4
+spec:
+  template:
+    spec:
+      containers:
+        - name: eval
+          image: poscar-jarvis:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.eval"]
+          args: ["--threshold", "0.9"]
+          envFrom:
+            - secretRef:
+                name: materials-agent-vault
+            - secretRef:
+                name: s3-workspace
+            - configMapRef:
+                name: poscar-jarvis-config
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "200m"
+      restartPolicy: Never
+      backoffLimit: 0
+  ttlSecondsAfterFinished: 3600

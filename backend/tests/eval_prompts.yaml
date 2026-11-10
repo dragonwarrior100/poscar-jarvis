@@ -1,0 +1,752 @@
+# Phase 4 eval prompts - 40+ English requests with expected intent fields
+# Cover: polymorphs, slabs, doping, vacancies, interstitials, strain, perturb,
+# prototypes, molecules, 2D-ish, vague carbon, units, typos
+
+- id: mp_id_anatase_supercell_vacancy
+  prompt: "give me a 3x3x1 supercell of anatase TiO2 with one oxygen vacancy"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    selection: lowest_ehull_matching_hint
+    cell: conventional
+    operations:
+      - {op: supercell, scaling: [3, 3, 1]}
+      - {op: vacancy, element: O, count: 1}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_rutile_slab
+  prompt: "a 12 angstrom thick (1 0 1) slab of rutile TiO2 with 15 angstrom vacuum"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    selection: lowest_ehull_matching_hint
+    cell: conventional
+    operations:
+      - {op: slab, miller: [1, 0, 1], min_thickness_ang: 12, vacuum_ang: 15}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_water_molecule
+  prompt: "an isolated water molecule in a box"
+  expected:
+    source_kind: molecule
+    source_value: "H2O"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 10}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_rocksalt_nacl
+  prompt: "build me a rocksalt crystal using Na and Cl"
+  expected:
+    source_kind: prototype
+    source_value: "rocksalt"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_carbon_clarifying
+  prompt: "carbon"
+  expected:
+    source_kind: formula
+    source_value: "C"
+    clarifying: true
+    confidence_min: 0.0
+
+- id: mp_id_graphite_by_name
+  prompt: "graphite"
+  expected:
+    source_kind: formula
+    source_value: "C"
+    clarifying: true
+    confidence_min: 0.0
+
+- id: mp_id_diamond_by_name
+  prompt: "diamond"
+  expected:
+    source_kind: formula
+    source_value: "C"
+    clarifying: true
+    confidence_min: 0.0
+
+- id: mp_id_anatase_supercell_vacancy_explicit
+  prompt: "3x3x1 supercell of anatase TiO2 with one oxygen vacancy"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    selection: lowest_ehull_matching_hint
+    cell: conventional
+    operations:
+      - {op: supercell, scaling: [3, 3, 1]}
+      - {op: vacancy, element: O, count: 1}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_rutile_slab_explicit
+  prompt: "a 12 angstrom thick (1 0 1) slab of rutile TiO2 with 15 angstrom vacuum"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    selection: lowest_ehull_matching_hint
+    cell: conventional
+    operations:
+      - {op: slab, miller: [1, 0, 1], min_thickness_ang: 12, vacuum_ang: 15}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_water_molecule_explicit
+  prompt: "an isolated water molecule in a box"
+  expected:
+    source_kind: molecule
+    source_value: "H2O"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 10}
+    clarifying: false
+    confidence_min: 0.9
+
+- id: mp_id_rocksalt_explicit
+  prompt: "a rocksalt crystal"
+  expected:
+    source_kind: prototype
+    source_value: "rocksalt"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_mp149_ground
+  prompt: "mp-149"
+  expected:
+    source_kind: mp_id
+    source_value: "mp-149"
+    selection: exact_id
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.95
+
+- id: mp_id_mp390_anatase
+  prompt: "mp-390"
+  expected:
+    source_kind: mp_id
+    source_value: "mp-390"
+    selection: exact_id
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.95
+
+- id: mp_id_substitution_nb_on_ti
+  prompt: "substitute 1 Ti with Nb in anatase TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: substitute, from_el: Ti, to_el: Nb, count: 1}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_doping_5_percent_nb
+  prompt: "dope anatase TiO2 with 5 percent Nb"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: substitute, from_el: Ti, to_el: Nb, fraction: 0.05}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_vacancy_2_percent_oxygen
+  prompt: "create a 2 percent oxygen vacancy in rutile TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    operations:
+      - {op: vacancy, element: O, fraction: 0.02}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_vacancy_two_oxygens
+  prompt: "two oxygen vacancies in anatase TiO2 supercell"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: vacancy, element: O, count: 2}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_interstitial_li
+  prompt: "add one interstitial Li to anatase TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: interstitial, element: Li, count: 1}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_strain_biaxial
+  prompt: "apply 2 percent biaxial strain to rutile TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    operations:
+      - {op: strain, percent: [2, 2, 0]}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_strain_hydrostatic
+  prompt: "hydrostatic strain of 5 percent on anatase TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: strain, percent: [5, 5, 5]}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_perturb_small
+  prompt: "perturb anatase TiO2 with max 0.05 angstrom displacement"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: perturb, max_disp_ang: 0.05}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_perovskite_cubic
+  prompt: "build a cubic perovskite with A=Ca, B=Ti, X=O"
+  expected:
+    source_kind: prototype
+    source_value: "perovskite"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_zincblende_gan
+  prompt: "zincblende GaN"
+  expected:
+    source_kind: prototype
+    source_value: "zincblende"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_wurtzite_zno
+  prompt: "wurtzite ZnO"
+  expected:
+    source_kind: prototype
+    source_value: "wurtzite"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_fcc_copper
+  prompt: "fcc copper"
+  expected:
+    source_kind: prototype
+    source_value: "fcc"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_bcc_iron
+  prompt: "bcc iron"
+  expected:
+    source_kind: prototype
+    source_value: "bcc"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_hcp_magnesium
+  prompt: "hcp magnesium"
+  expected:
+    source_kind: prototype
+    source_value: "hcp"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_diamond_silicon
+  prompt: "diamond structure silicon"
+  expected:
+    source_kind: prototype
+    source_value: "diamond"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_cscl_cscs
+  prompt: "CsCl structure"
+  expected:
+    source_kind: prototype
+    source_value: "cscl"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_molecule_co2
+  prompt: "carbon dioxide molecule in a box with 12 angstrom padding"
+  expected:
+    source_kind: molecule
+    source_value: "CO2"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 12}
+    clarifying: false
+    confidence_min: 0.9
+
+- id: mp_id_molecule_ammonia
+  prompt: "NH3 molecule"
+  expected:
+    source_kind: molecule
+    source_value: "NH3"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 10}
+    clarifying: false
+    confidence_min: 0.9
+
+- id: mp_id_2d_graphene
+  prompt: "graphene"
+  expected:
+    source_kind: formula
+    source_value: "C"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.85
+
+- id: mp_id_2d_mos2
+  prompt: "MoS2 monolayer"
+  expected:
+    source_kind: formula
+    source_value: "MoS2"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.85
+
+- id: mp_id_2d_hbn
+  prompt: "hexagonal boron nitride"
+  expected:
+    source_kind: formula
+    source_value: "BN"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.85
+
+- id: mp_id_typo_tio2
+  prompt: "tio2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    clarifying: false
+    confidence_min: 0.85
+
+- id: mp_id_typo_anatase
+  prompt: "anatas TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    clarifying: true
+    confidence_min: 0.0
+
+- id: mp_id_units_nm
+  prompt: "a 0.5 nm thick rutile slab"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    operations:
+      - {op: slab, miller: [1, 0, 1], min_thickness_ang: 5, vacuum_ang: 15}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_multiple_vacancies
+  prompt: "three oxygen vacancies in a 2x2x2 supercell of anatase TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: supercell, scaling: [2, 2, 2]}
+      - {op: vacancy, element: O, count: 3}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_slab_with_symmetry
+  prompt: "symmetric rutile (1 1 0) slab, 20 angstrom thick with 15 angstrom vacuum"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    operations:
+      - {op: slab, miller: [1, 1, 0], min_thickness_ang: 20, vacuum_ang: 15, symmetric: true}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_substitution_fraction
+  prompt: "replace 10 percent of Ti with Nb in anatase TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: substitute, from_el: Ti, to_el: Nb, fraction: 0.1}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_vacancy_fraction
+  prompt: "0.05 vacancy fraction of O in rutile TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    operations:
+      - {op: vacancy, element: O, fraction: 0.05}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_interstitial_fraction
+  prompt: "interstitial Li at 5 percent fraction in anatase TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: anatase
+    operations:
+      - {op: interstitial, element: Li, fraction: 0.05}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_uniaxial_strain
+  prompt: "apply 3 percent strain along c axis to rutile"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    operations:
+      - {op: strain, percent: [0, 0, 3]}
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_molecule_ch4
+  prompt: "methane molecule"
+  expected:
+    source_kind: molecule
+    source_value: "CH4"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 10}
+    clarifying: false
+    confidence_min: 0.9
+
+- id: mp_id_prototype_fluorite
+  prompt: "fluorite structure with Ca and F"
+  expected:
+    source_kind: prototype
+    source_value: "fluorite"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_rutile_Prototype
+  prompt: "rutile prototype with Sn and O"
+  expected:
+    source_kind: prototype
+    source_value: "rutile"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_spinel
+  prompt: "spinel with Mg and Al"
+  expected:
+    source_kind: prototype
+    source_value: "spinel"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_very_vague_what
+  prompt: "what is TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    clarifying: false
+    confidence_min: 0.85
+
+- id: mp_id_ambiguous_polymorph
+  prompt: "TiO2"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    clarifying: true
+    confidence_min: 0.0
+
+- id: mp_id_multiple_dopants_typo
+  prompt: "dope TiO2 with Nb and Ta"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    clarifying: true
+    confidence_min: 0.0
+
+- id: mp_id_molecule_h2o2
+  prompt: "hydrogen peroxide molecule"
+  expected:
+    source_kind: molecule
+    source_value: "H2O2"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 10}
+    clarifying: false
+    confidence_min: 0.9
+
+- id: mp_id_slab_miller_001
+  prompt: " rutile (0 0 1) slab, 15 angstrom thick, 12 vacuum"
+  expected:
+    source_kind: formula
+    source_value: "TiO2"
+    polymorph_hint: rutile
+    operations:
+      - {op: slab, miller: [0, 0, 1], min_thickness_ang: 15, vacuum_ang: 12}
+    clarifying: false
+    confidence_min: 0.8
+
+- id: mp_id_2d_mos2_monolayer
+  prompt: "MoS2 2D monolayer"
+  expected:
+    source_kind: formula
+    source_value: "MoS2"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.85
+
+- id: mp_id_mp149_ground_explicit
+  prompt: "mp-149"
+  expected:
+    source_kind: mp_id
+    source_value: "mp-149"
+    selection: exact_id
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.95
+
+- id: mp_id_mp390_anatase_explicit
+  prompt: "mp-390"
+  expected:
+    source_kind: mp_id
+    source_value: "mp-390"
+    selection: exact_id
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.95
+
+- id: mp_id_2d_hbn_monolayer
+  prompt: "hexagonal boron nitride 2D"
+  expected:
+    source_kind: formula
+    source_value: "BN"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.85
+
+- id: mp_id_prototype_perovskite_simple
+  prompt: "perovskite"
+  expected:
+    source_kind: prototype
+    source_value: "perovskite"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_zincblende
+  prompt: "zincblende"
+  expected:
+    source_kind: prototype
+    source_value: "zincblende"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_wurtzite
+  prompt: "wurtzite"
+  expected:
+    source_kind: prototype
+    source_value: "wurtzite"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_fcc
+  prompt: "fcc"
+  expected:
+    source_kind: prototype
+    source_value: "fcc"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_bcc
+  prompt: "bcc"
+  expected:
+    source_kind: prototype
+    source_value: "bcc"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_hcp
+  prompt: "hcp"
+  expected:
+    source_kind: prototype
+    source_value: "hcp"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_diamond
+  prompt: "diamond"
+  expected:
+    source_kind: prototype
+    source_value: "diamond"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_cscl
+  prompt: "CsCl structure"
+  expected:
+    source_kind: prototype
+    source_value: "cscl"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_fluorite_simple
+  prompt: "fluorite"
+  expected:
+    source_kind: prototype
+    source_value: "fluorite"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_rutile_simple
+  prompt: "rutile"
+  expected:
+    source_kind: prototype
+    source_value: "rutile"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_prototype_spinel_simple
+  prompt: "spinel"
+  expected:
+    source_kind: prototype
+    source_value: "spinel"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.7
+
+- id: mp_id_molecule_h2o_simple
+  prompt: "water"
+  expected:
+    source_kind: molecule
+    source_value: "H2O"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 10}
+    clarifying: false
+    confidence_min: 0.9
+
+- id: mp_id_molecule_co2_simple
+  prompt: "carbon dioxide molecule"
+  expected:
+    source_kind: molecule
+    source_value: "CO2"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 10}
+    clarifying: false
+    confidence_min: 0.9
+
+- id: mp_id_molecule_nh3_simple
+  prompt: "ammonia molecule"
+  expected:
+    source_kind: molecule
+    source_value: "NH3"
+    cell: as_is
+    operations:
+      - {op: box_molecule, padding_ang: 10}
+    clarifying: false
+    confidence_min: 0.9
+
+- id: mp_id_2d_graphene_simple
+  prompt: "graphene"
+  expected:
+    source_kind: formula
+    source_value: "C"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.85
+
+- id: mp_id_2d_mos2_simple
+  prompt: "MoS2 monolayer"
+  expected:
+    source_kind: formula
+    source_value: "MoS2"
+    cell: conventional
+    operations: []
+    clarifying: false
+    confidence_min: 0.85

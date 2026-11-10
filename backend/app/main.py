@@ -1,0 +1,498 @@
+"""FastAPI application for POSCAR-JARVIS.
+
+Probes, diagnostics, and the full pipeline (interpret / build / generate /
+candidates / download) are implemented. The models in this module are the single
+source of truth for the HTTP contract; the TypeScript mirror in frontend/src/api.ts
+must be kept in lockstep. Field names, nullability and the `seed` echo are part
+of that contract.
+"""
+
+import json
+import logging
+import os
+import uuid
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import FastAPI, HTTPException, Path as PathParam, Query as QueryParam
+from fastapi.responses import PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app import builder, llm, mp_client, storage, validate
+from app.intent import (
+    BoxMoleculeOp,
+    Intent,
+    InterstitialOp,
+    PerturbOp,
+    SlabOp,
+    StrainOp,
+    SubstituteOp,
+    SupercellOp,
+    VacancyOp,
+)
+
+from pymatgen.io.cif import CifWriter
+from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+API_VERSION = "1"
+
+log = logging.getLogger("poscar-jarvis")
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "info").upper())
+
+app = FastAPI(
+    title="POSCAR-JARVIS",
+    version="0.1.0",
+    description=f"Natural language to validated VASP POSCAR. Wire contract v{API_VERSION}.",
+)
+
+DEV_MOCK = os.getenv("DEV_MOCK") == "1"
+
+#: job_id doubles as an S3 path segment, so it must never contain a separator or dots.
+JOB_ID_PATTERN = r"^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$"
+#: The ``mp-test-`` namespace exists only in DEV_MOCK mode (AGENTS.md §3); in the
+#: cluster, only real Materials Project ids are accepted on the wire.
+MP_ID_PATTERN = r"^mp-(?:[0-9]{1,7}|test-[0-9]{1,7})$" if DEV_MOCK else r"^mp-[0-9]{1,7}$"
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+Question = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+Narration = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+JobId = Annotated[str, StringConstraints(strip_whitespace=True, pattern=JOB_ID_PATTERN)]
+MpId = Annotated[str, StringConstraints(strip_whitespace=True, pattern=MP_ID_PATTERN)]
+
+_NOT_IMPLEMENTED = {501: {"description": "Phase-1 contract stub; not implemented yet."}}
+
+
+class ApiModel(BaseModel):
+    """Base for every wire model: unknown keys are rejected, never silently dropped."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+# --------------------------------------------------------------------------------------
+# Requests
+# --------------------------------------------------------------------------------------
+
+
+class InterpretRequest(ApiModel):
+    text: Text = Field(
+        description="What the user typed or said, verbatim.",
+        examples=["3x3x1 supercell of anatase TiO2 with one oxygen vacancy"],
+    )
+
+
+class BuildRequest(ApiModel):
+    intent: Intent = Field(description="A previously validated Intent (POST /api/interpret).")
+    seed: int | None = Field(
+        default=None,
+        ge=0,
+        le=2**32 - 1,
+        description=(
+            "Seed for random defect placement. Omit for a fresh seed; the seed actually "
+            "used is echoed in BuildResult.seed and can be sent back to reproduce the build."
+        ),
+    )
+
+
+class GenerateRequest(ApiModel):
+    text: Text = Field(
+        description="What the user typed or said, verbatim.",
+        examples=["a 12 angstrom thick (1 0 1) slab of rutile TiO2 with 15 angstrom vacuum"],
+    )
+    seed: int | None = Field(default=None, ge=0, le=2**32 - 1)
+
+
+# --------------------------------------------------------------------------------------
+# Responses
+# --------------------------------------------------------------------------------------
+
+
+class LatticeParams(ApiModel):
+    a: float = Field(gt=0, description="Angstrom.")
+    b: float = Field(gt=0, description="Angstrom.")
+    c: float = Field(gt=0, description="Angstrom.")
+    alpha: float = Field(gt=0, lt=180, description="Degrees.")
+    beta: float = Field(gt=0, lt=180, description="Degrees.")
+    gamma: float = Field(gt=0, lt=180, description="Degrees.")
+
+
+class InterpretResponse(ApiModel):
+    intent: Intent
+    assumptions: list[Note] = Field(
+        description=(
+            "Mirrors intent.assumptions, so envelope-only clients do not have to dig into "
+            "the intent. Kept identical by the /api/interpret implementation."
+        )
+    )
+    clarifying_question: Question | None = Field(
+        description="Set when the interpreter is unsure; the app asks this instead of building."
+    )
+
+
+class BuildResult(ApiModel):
+    """Everything the UI needs in one payload (AGENTS.md §8)."""
+
+    job_id: JobId = Field(description="Opaque id, also the download key and S3 path segment.")
+    poscar: Annotated[str, StringConstraints(min_length=1)] = Field(
+        description="Full POSCAR text; byte-identical to the download payload."
+    )
+    formula: ShortText = Field(description="Reduced formula of the written structure.")
+    nsites: int = Field(ge=1, description="Atom count in the written POSCAR.")
+    spacegroup: str | None = Field(
+        description=(
+            "Spacegroup symbol of the final structure, or null when it is not meaningful "
+            "(molecules, heavily perturbed cells)."
+        )
+    )
+    lattice: LatticeParams
+    mp_id: MpId | None = Field(
+        description="Source Materials Project id, or null for prototypes and molecules."
+    )
+    assumptions: list[Note] = Field(description="Interpretation notes from the intent.")
+    warnings: list[Note] = Field(
+        description=(
+            "Non-fatal validation findings (shown in amber). Blocking problems abort the "
+            "request with 422 instead of being reported here."
+        )
+    )
+    narration: Narration = Field(description="One or two spoken-style sentences for speechSynthesis.")
+    cif: Annotated[str, StringConstraints(min_length=1)] = Field(
+        description="CIF for 3Dmol rendering only; the POSCAR is the download artifact."
+    )
+    seed: int = Field(
+        ge=0,
+        le=2**32 - 1,
+        description="Seed actually used for random choices; send it back to reproduce this structure.",
+    )
+
+
+class Candidate(ApiModel):
+    """One Materials Project polymorph, as shown in the candidates picker."""
+
+    mp_id: MpId
+    formula: ShortText
+    spacegroup: str | None = Field(description="Null when MP has no symmetry analysis for the entry.")
+    spacegroup_number: int | None = Field(ge=1, le=230)
+    e_above_hull: float | None = Field(description="eV/atom; null when MP has no hull entry.")
+    nsites: int = Field(ge=1, description="Atoms in the MP conventional cell.")
+
+
+# --------------------------------------------------------------------------------------
+# Probes
+# --------------------------------------------------------------------------------------
+
+
+def _keys_present() -> bool:
+    if DEV_MOCK:
+        return True
+    return bool(os.getenv("MP_API_KEY")) and bool(os.getenv("ASU_API_KEY"))
+
+
+@app.get("/healthz", tags=["ops"])
+def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/readyz", tags=["ops"])
+def readyz() -> dict[str, str]:
+    if not _keys_present():
+        raise HTTPException(status_code=503, detail="missing required API keys")
+    return {"status": "ready"}
+
+
+@app.get("/api/diagnostics", tags=["ops"], summary="Live self-test (run in the cluster)")
+def diagnostics() -> dict:
+    checks = {}
+    mp_id = "mp-test-1" if DEV_MOCK else "mp-149"
+    try:
+        data = mp_client.fetch_material(mp_id)
+        checks["materials_project"] = {
+            "ok": True,
+            "detail": "fetched " + str(data.get("material_id", mp_id)),
+        }
+    except Exception as e:  # noqa: BLE001 - diagnostics must report, never raise
+        checks["materials_project"] = {"ok": False, "error": str(e)}
+    checks["voyager"] = llm.diagnostics_chat()
+    checks["s3"] = storage.diagnostics()
+    overall = all(isinstance(v, dict) and v.get("ok") is True for v in checks.values())
+    return {"ok": overall, "checks": checks}
+
+
+# --------------------------------------------------------------------------------------
+# Pipeline (Phase 1 stubs -- the shapes below are final)
+# --------------------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/interpret",
+    response_model=InterpretResponse,
+    tags=["pipeline"],
+    summary="English/voice -> Intent JSON (no structure is built)",
+)
+def interpret(body: InterpretRequest) -> InterpretResponse:
+    try:
+        intent = llm.interpret(body.text)
+    except llm.LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return InterpretResponse(
+        intent=intent,
+        assumptions=list(intent.assumptions),
+        clarifying_question=intent.clarifying_question,
+    )
+
+
+def _spacegroup_of(structure, intent: Intent):
+    if intent.source.kind == "molecule":
+        return None
+    if any(isinstance(op, PerturbOp) for op in intent.operations):
+        return None
+    try:
+        return SpacegroupAnalyzer(structure, symprec=0.01).get_space_group_symbol()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _op_summary(op) -> str:
+    if isinstance(op, SupercellOp):
+        if isinstance(op.scaling[0], list):
+            return "supercell matrix"
+        return "supercell " + "x".join(str(x) for x in op.scaling)
+    if isinstance(op, SlabOp):
+        return (
+            f"slab ({' '.join(str(i) for i in op.miller)}) "
+            f"{op.min_thickness_ang:g} Å thick, {op.vacuum_ang:g} Å vacuum"
+        )
+    if isinstance(op, SubstituteOp):
+        n = op.count if op.count is not None else f"{op.fraction:g} fraction"
+        return f"substitute {op.from_el}->{op.to_el} x{n}"
+    if isinstance(op, VacancyOp):
+        n = op.count if op.count is not None else f"{op.fraction:g} fraction"
+        return f"{n} {op.element} vacancy" if (op.count or 0) == 1 else f"{n} {op.element} vacancies"
+    if isinstance(op, InterstitialOp):
+        n = op.count if op.count is not None else f"{op.fraction:g} fraction"
+        return f"{n} {op.element} interstitial"
+    if isinstance(op, StrainOp):
+        return f"strain {op.percent} percent"
+    if isinstance(op, PerturbOp):
+        return f"perturb {op.max_disp_ang:g} Å"
+    if isinstance(op, BoxMoleculeOp):
+        return f"box with {op.padding_ang:g} Å padding"
+    d = op.model_dump() if hasattr(op, "model_dump") else dict(op)
+    return str(d)
+
+
+def _build_summary(intent: Intent, out, spacegroup) -> str:
+    parts = []
+    src = intent.source
+    if src.kind == "mp_id":
+        parts.append(f"source mp-id {src.value}")
+    elif src.kind == "prototype":
+        roles = ", ".join(f"{r}={e}" for r, e in sorted((src.elements_for_prototype or {}).items()))
+        parts.append(f"{src.value} prototype ({roles})")
+    elif src.kind == "molecule":
+        parts.append(f"{src.value} molecule")
+    else:
+        parts.append(f"{src.value} ({src.kind})")
+        if src.polymorph_hint:
+            parts.append(f"polymorph {src.polymorph_hint}")
+    parts.append(f"cell {intent.cell}")
+    if intent.operations:
+        parts.append("operations: " + "; ".join(_op_summary(op) for op in intent.operations))
+    lattice = out.structure.lattice
+    parts.append(
+        f"Result: {out.structure.num_sites} atoms, "
+        f"{out.structure.composition.reduced_formula}, "
+        f"a={lattice.a:.2f} b={lattice.b:.2f} c={lattice.c:.2f} Å"
+    )
+    if spacegroup:
+        parts.append(f"spacegroup {spacegroup}")
+    if out.mp_id:
+        parts.append(f"mp-id {out.mp_id}")
+    warnings = out.warnings or []
+    if warnings:
+        parts.append("Warnings: " + " | ".join(warnings))
+    else:
+        parts.append("Warnings: none")
+    return ". ".join(parts)
+
+
+def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
+    structure = out.structure
+    spacegroup = _spacegroup_of(structure, intent)
+    sd = None
+    try:
+        sd = validate.selective_dynamics_array(
+            structure, intent.output.selective_dynamics, intent.output.fix_fraction
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    coords = intent.output.coords or "direct"
+    comment = intent.output.comment or ""
+    try:
+        poscar = validate.write_poscar(
+            structure, coords=coords, comment=comment, selective_dynamics=sd
+        )
+        validate.assert_round_trip(structure, poscar)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    cif = str(CifWriter(structure))
+    job_id = uuid.uuid4().hex
+    try:
+        storage.put(f"poscars/{job_id}/POSCAR", poscar.encode())
+        storage.put(
+            f"poscars/{job_id}/meta.json",
+            json.dumps({"formula": structure.composition.reduced_formula}).encode(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("failed to persist poscar %s: %s", job_id, exc)
+
+    summary = _build_summary(intent, out, spacegroup)
+    try:
+        narration = llm.narrate(summary)
+    except llm.LLMError as exc:
+        log.warning("narration failed: %s", exc)
+        narration = f"Done. {structure.composition.reduced_formula}, {structure.num_sites} atoms. Ready to download."
+
+    lattice = LatticeParams(
+        a=structure.lattice.a,
+        b=structure.lattice.b,
+        c=structure.lattice.c,
+        alpha=structure.lattice.alpha,
+        beta=structure.lattice.beta,
+        gamma=structure.lattice.gamma,
+    )
+    return BuildResult(
+        job_id=job_id,
+        poscar=poscar,
+        formula=structure.composition.reduced_formula,
+        nsites=structure.num_sites,
+        spacegroup=spacegroup,
+        lattice=lattice,
+        mp_id=out.mp_id,
+        assumptions=list(intent.assumptions) + list(out.assumptions),
+        warnings=list(out.warnings),
+        narration=narration,
+        cif=cif,
+        seed=seed_used,
+    )
+
+
+@app.post(
+    "/api/build",
+    response_model=BuildResult,
+    tags=["pipeline"],
+    summary="Intent JSON -> validated POSCAR",
+)
+def build_endpoint(body: BuildRequest) -> BuildResult:
+    intent = body.intent
+    if intent.clarifying_question is not None:
+        raise HTTPException(
+            status_code=422, detail=f"clarifying_question: {intent.clarifying_question}"
+        )
+    try:
+        out = builder.build(intent, seed=body.seed)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(exc))
+    return _make_build_result(intent, out, out.seed)
+
+
+@app.post(
+    "/api/generate",
+    response_model=BuildResult,
+    tags=["pipeline"],
+    summary="interpret + build in one call",
+)
+def generate(body: GenerateRequest) -> BuildResult:
+    try:
+        intent = llm.interpret(body.text)
+    except llm.LLMError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if intent.clarifying_question is not None:
+        raise HTTPException(
+            status_code=422, detail=f"clarifying_question: {intent.clarifying_question}"
+        )
+    try:
+        out = builder.build(intent, seed=body.seed)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(exc))
+    return _make_build_result(intent, out, out.seed)
+
+
+@app.get(
+    "/api/candidates",
+    response_model=list[Candidate],
+    tags=["data"],
+    summary="Materials Project polymorphs for a formula",
+)
+def candidates(
+    formula: Annotated[
+        str, QueryParam(min_length=1, max_length=200, description="Formula, e.g. TiO2", examples=["TiO2"])
+    ],
+) -> list[Candidate]:
+    try:
+        rows = mp_client.search_materials(formula)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc))
+    result = []
+    for row in rows:
+        result.append(
+            Candidate(
+                mp_id=row["mp_id"],
+                formula=row["formula"],
+                spacegroup=row.get("spacegroup"),
+                spacegroup_number=row.get("spacegroup_number"),
+                e_above_hull=row.get("e_above_hull"),
+                nsites=row.get("nsites", 1) or 1,
+            )
+        )
+    return result
+
+
+@app.get(
+    "/api/download/{job_id}",
+    response_class=PlainTextResponse,
+    response_model=None,
+    tags=["data"],
+    summary="Download the POSCAR for a finished build",
+)
+def download(
+    job_id: Annotated[
+        str,
+        PathParam(
+            min_length=8,
+            max_length=64,
+            pattern=JOB_ID_PATTERN,
+            description="job_id from BuildResult.",
+        ),
+    ],
+) -> PlainTextResponse:
+    data = storage.get(f"poscars/{job_id}/POSCAR")
+    if not data:
+        raise HTTPException(status_code=404, detail="unknown or expired job_id")
+    poscar = data.decode() if isinstance(data, (bytes, bytearray)) else str(data)
+    formula = None
+    meta = storage.get(f"poscars/{job_id}/meta.json")
+    if meta:
+        try:
+            meta_obj = json.loads(meta.decode() if isinstance(meta, (bytes, bytearray)) else meta)
+            formula = meta_obj.get("formula")
+        except Exception:  # noqa: BLE001
+            formula = None
+    if not formula:
+        formula = "structure"
+    filename = f"POSCAR_{formula}_{job_id}"
+    return PlainTextResponse(
+        poscar, headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
+
+
+static_dir = Path(__file__).resolve().parent / "static"
+if static_dir.is_dir():
+    app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")

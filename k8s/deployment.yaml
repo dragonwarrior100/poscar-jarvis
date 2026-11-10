@@ -1,0 +1,74 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: poscar-jarvis-config
+data:
+  # Fill in from Voyager's API-key docs page (Phase 0 confirms the exact URL)
+  VOYAGER_BASE_URL: "https://voyager.rc.asu.edu/api/v1"
+  VOYAGER_MODEL: "glm-5-3"
+  LOG_LEVEL: "info"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: poscar-jarvis
+  labels:
+    app: poscar-jarvis
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: poscar-jarvis
+  template:
+    metadata:
+      labels:
+        app: poscar-jarvis
+    spec:
+      containers:
+        - name: app
+          # Replace with your registry path after `docker push`
+          image: ghcr.io/YOUR_USER/poscar-jarvis:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - secretRef:
+                name: materials-agent-vault   # ASU_API_KEY, MP_API_KEY
+            - secretRef:
+                name: s3-workspace            # AWS_*, S3_BUCKET, S3_PREFIX
+            - configMapRef:
+                name: poscar-jarvis-config
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "768Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 24        # pymatgen import is slow; allow 2 min
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: poscar-jarvis
+spec:
+  selector:
+    app: poscar-jarvis
+  ports:
+    - port: 80
+      targetPort: http
+      name: http
+# Optional: add an Ingress with TLS if your cluster provides one.
+# Voice input needs HTTPS or localhost, so port-forward works out of the box:
+#   kubectl port-forward svc/poscar-jarvis 8080:80   -> http://localhost:8080
