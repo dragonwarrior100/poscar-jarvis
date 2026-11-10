@@ -35,7 +35,7 @@ spec:
               name: http
           envFrom:
             - secretRef:
-                name: materials-agent-vault   # ASU_API_KEY, MP_API_KEY
+                name: materials-project-keys   # ASU_API_KEY, MP_API_KEY
             - secretRef:
                 name: s3-workspace            # AWS_*, S3_BUCKET, S3_PREFIX
             - configMapRef:

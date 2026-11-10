@@ -44,7 +44,7 @@ English/voice ──► LLM (Voyager) ──► Intent JSON ──► Pydantic v
 
 ## 3. Environment variables (injected by Kubernetes — never hardcode, never log values)
 
-From secret `materials-agent-vault`: `ASU_API_KEY`, `MP_API_KEY`
+From secret `materials-project-keys`: `ASU_API_KEY`, `MP_API_KEY`
 From secret `s3-workspace`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`,
 `AWS_ENDPOINT_URL`, `S3_BUCKET`, `S3_PREFIX`
 From ConfigMap `poscar-jarvis-config`: `VOYAGER_BASE_URL`, `VOYAGER_MODEL`, `LOG_LEVEL`
