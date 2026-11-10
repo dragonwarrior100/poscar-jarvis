@@ -50,7 +50,7 @@ from app.intent import ELEMENTS, Intent
 log = logging.getLogger(__name__)
 
 DEV_MOCK = os.getenv("DEV_MOCK") == "1"
-VOYAGER_BASE_URL = os.getenv("VOYAGER_BASE_URL", "https://voyager.rc.asu.edu/api/v1")
+VOYAGER_BASE_URL = os.getenv("VOYAGER_BASE_URL", "https://openai.rc.asu.edu/v1")
 VOYAGER_MODEL = os.getenv("VOYAGER_MODEL", "glm-5-3")
 VOYAGER_REASONING_EFFORT = os.getenv("VOYAGER_REASONING_EFFORT", "low")
 

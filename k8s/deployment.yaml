@@ -4,7 +4,7 @@ metadata:
   name: poscar-jarvis-config
 data:
   # Fill in from Voyager's API-key docs page (Phase 0 confirms the exact URL)
-  VOYAGER_BASE_URL: "https://voyager.rc.asu.edu/api/v1"
+  VOYAGER_BASE_URL: "https://openai.rc.asu.edu/v1"
   VOYAGER_MODEL: "glm-5-3"
   LOG_LEVEL: "info"
 ---
@@ -28,7 +28,7 @@ spec:
       containers:
         - name: app
           # Replace with your registry path after `docker push`
-          image: ghcr.io/YOUR_USER/poscar-jarvis:0.1.0
+          image: ghcr.io/dragonwarrior100/poscar-jarvis:0.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
