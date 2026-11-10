@@ -62,7 +62,6 @@ Narration = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 JobId = Annotated[str, StringConstraints(strip_whitespace=True, pattern=JOB_ID_PATTERN)]
 MpId = Annotated[str, StringConstraints(strip_whitespace=True, pattern=MP_ID_PATTERN)]
 
-_NOT_IMPLEMENTED = {501: {"description": "Phase-1 contract stub; not implemented yet."}}
 
 
 class ApiModel(BaseModel):
