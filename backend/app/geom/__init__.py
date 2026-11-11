@@ -15,7 +15,8 @@ Modules:
         dimensionality and layer normals), ``layer_normal``.
     vacuum: ``measure_vacuum`` (largest periodic gap along a normal),
         ``image_distances`` (spurious-interaction check), ``c_star_normal``.
-    layers: ``layer_stats`` (layer count, thicknesses, interlayer gaps).
+    layers: ``layer_stats`` (layer count, thicknesses, interlayer gaps),
+        ``extract_layers`` (cut N layers, rebuild a 2D cell, normal to z).
 """
 
 from app.geom.bonding import (
@@ -26,7 +27,13 @@ from app.geom.bonding import (
     layer_normal,
     normal_from_miller,
 )
-from app.geom.layers import LayerInfo, LayerStats, layer_stats
+from app.geom.layers import (
+    LayerExtraction,
+    LayerInfo,
+    LayerStats,
+    extract_layers,
+    layer_stats,
+)
 from app.geom.vacuum import (
     c_star_normal,
     image_distances,
@@ -38,10 +45,12 @@ __all__ = [
     "CUTOFF_SCALE",
     "CRYSTALNN_MAX_SITES",
     "Component",
+    "LayerExtraction",
     "LayerInfo",
     "LayerStats",
     "bonded_components",
     "c_star_normal",
+    "extract_layers",
     "image_distances",
     "layer_normal",
     "layer_stats",
