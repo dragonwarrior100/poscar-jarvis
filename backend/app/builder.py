@@ -96,21 +96,63 @@ _CELLS: tuple[str, ...] = ("conventional", "primitive", "as_is")
 #: AGENTS.md §4: "a fixed seed returned in the response").
 _SEED_MAX = 2**32
 
-#: Normalised base names of the known 2D materials
-#: (:func:`prototypes.build_2d`, AGENTS.md §5.9). Mirrors the key
-#: normalisation inside ``build_2d``: lowercase, spaces/underscores/hyphens
-#: stripped.
+#: Normalised base names of the 2D materials the built-in prototypes can
+#: build directly (:func:`prototypes.build_2d`). Used as the *fallback*
+#: when a monolayer request's bulk material has no Materials Project entry
+#: (AGENTS.md §5.9); every other layered material goes through bulk
+#: resolution + :func:`geom.extract_layers` (task 11). Mirrors the key
+#: normalisation inside ``build_2d``: lowercase, separators stripped.
 _2D_KEYS: frozenset[str] = frozenset(
     {"graphene", "mos2", "hbn", "bn", "hexagonalboronnitride"}
 )
 
-#: Routing keywords that mark a formula as the *monolayer* (AGENTS.md §5.9).
-#: Stored in separator-stripped form ("single layer" -> "singlelayer") and
-#: matched against the same-stripped value/polymorph_hint.
-_2D_KEYWORDS: tuple[str, ...] = ("monolayer", "singlelayer", "2d", "sheet")
-
-#: Default vacuum along c for 2D sources, surfaced in assumptions.
+#: Default vacuum (Å) along c for extracted layers and for the built-in 2D
+#: prototype fallback, surfaced in assumptions (task 11: the measured
+#: vacuum must come out at least this large).
 _2D_VACUUM_ANG = prototypes.VACUUM_2D_ANG
+
+#: Layer-count words and the number of layers they name (task 11,
+#: SPEC_STRUCTURES_V2 §2), matched on the lowercased raw text with
+#: optional separators ("mono layer", "bi-layer", "single-layer").
+_LAYER_WORDS: tuple[tuple["re.Pattern[str]", int], ...] = (
+    (re.compile(r"\bmono\s*-?\s*layers?\b"), 1),
+    (re.compile(r"\bsingle\s*-?\s*layers?\b"), 1),
+    (re.compile(r"\bbi\s*-?\s*layers?\b"), 2),
+    (re.compile(r"\btri\s*-?\s*layers?\b"), 3),
+    (re.compile(r"\bquad(?:ruple)?\s*-?\s*layers?\b"), 4),
+)
+
+#: "N layers" / "N-layer" ("5 layers", "4-layer"). The leading guard keeps
+#: formula digits out of the count: in "Bi2Se3 5 layers" the "5" (after a
+#: space) matches while the glued "3" of "Se3" never can.
+_LAYER_COUNT_RE = re.compile(r"(?<![\w])(\d+)\s*-?\s*layers?\b")
+
+#: Generic 2D keywords: a "sheet" or "2D material" request means ONE layer.
+#: Matched as separator-stripped substrings, exactly like the old
+#: AGENTS.md §5.9 routing ("2D h-BN", "single layer sheet", ...).
+_LAYER_GENERIC_KEYWORDS: tuple[str, ...] = ("2d", "sheet")
+
+#: Every layer-request phrase, stripped from the source text to recover the
+#: BULK material name: layer words and counts, the generic 2D keywords and
+#: the preposition "of" ("monolayer of WS2" -> "WS2"). The same digit guard
+#: as :data:`_LAYER_COUNT_RE` applies.
+_LAYER_PHRASES_RE = re.compile(
+    r"(?<![\w])(?:\d+|mono|single|bi|tri|quad(?:ruple)?)\s*-?\s*layers?\b"
+    r"|\b2\s*-?\s*d\b"
+    r"|\bsheets?\b"
+    r"|\bof\b",
+    re.IGNORECASE,
+)
+
+#: 2D names that are not themselves chemical formulas, mapped to the bulk
+#: Materials Project query ``(value, polymorph_hint)`` that yields the
+#: layered parent: "graphene" *names* the monolayer, so its bulk is
+#: graphite — elemental carbon pinned to the graphite polymorph
+#: (spacegroup 194).
+_BULK_OF_2D_NAME: dict[str, tuple[str, str]] = {
+    "graphene": ("C", "graphite"),
+    "graphite": ("C", "graphite"),
+}
 
 #: Halogen symbols: AX2 halides get the fluorite prototype (CaF2, SrCl2).
 _HALOGENS: frozenset[str] = frozenset({"F", "Cl", "Br", "I"})
@@ -231,48 +273,62 @@ def _2d_squash(text: str) -> str:
     return "".join(text.lower().split()).replace("_", "").replace("-", "")
 
 
-def _2d_base_name(text: str) -> str:
-    """The bare 2D material name with the routing keywords stripped.
+def _strip_layer_phrases(text: str) -> str:
+    """``text`` with every layer-request phrase removed, case preserved.
 
-    ``"MoS2 monolayer"``, ``"2D h-BN"`` and ``"single layer MoS2"`` all
-    reduce to the base name :func:`prototypes.build_2d` understands
-    (``"mos2"`` / ``"hbn"``).
+    ``"monolayer of WS2"`` -> ``"WS2"``, ``"4-layer MoS2"`` -> ``"MoS2"``,
+    ``"2D h-BN"`` -> ``"h-BN"``. The result is the *bulk* material name the
+    layer request sits on top of.
     """
-    base = _2d_squash(text)
-    for keyword in _2D_KEYWORDS:
-        base = base.replace(keyword, "")
-    return base
+    return _LAYER_PHRASES_RE.sub(" ", text).strip()
 
 
-def _is_2d_source(source: Source) -> bool:
-    """True when a formula source explicitly names a known 2D monolayer.
+def _layer_request(source: Source) -> Optional[tuple[int, str]]:
+    """Parse a 2D layer request from a formula source (task 11, SPEC §2).
 
-    All three gates must pass (AGENTS.md §5.9):
+    Returns ``(n_layers, bulk_name)`` — the number of consecutive layers
+    asked for and the bulk material name under the layer words — or
+    ``None`` when the source is not a layer request. Both ``value`` and
+    ``polymorph_hint`` are searched (``"WS2"`` + hint ``"monolayer"`` is a
+    monolayer request); the bulk name always comes from ``value`` alone.
 
-    * ``kind == "formula"`` — an mp-id / chemsys / prototype / molecule is
-      never re-routed to the 2D builder;
-    * the user asked for the monolayer: the value is exactly ``"graphene"``
-      (the name itself means the monolayer) **or** the value or
-      ``polymorph_hint`` carries a 2D keyword ("monolayer", "single layer",
-      "2d", "sheet");
-    * the base formula under the keywords is a known 2D material (graphene,
-      MoS2, hBN/BN).
+    Recognised, separator-insensitively:
 
-    Bare ``"MoS2"`` / ``"hBN"`` without a keyword name the *bulk* material
-    and stay on the Materials Project / prototype-fallback path, so the
-    builder never silently swaps a bulk crystal for a monolayer.
+    * ``"monolayer"`` / ``"single layer"`` (1), ``"bilayer"`` (2),
+      ``"trilayer"`` (3), ``"quadlayer"`` (4);
+    * ``"N layers"`` / ``"N-layer"`` (N) — formula digits glued to an
+      element symbol (``"Bi2Se3 layers"``) are deliberately *not* a count;
+    * the generic 2D keywords ``"2D"`` / ``"sheet"`` (one layer);
+    * the name ``"graphene"`` — which *means* the monolayer, so the
+      request is one layer of its bulk, graphite.
+
+    A bare formula (``"WS2"``) is never a layer request: without the word
+    it names the bulk crystal and stays on the Materials Project path
+    (SPEC §0: "monolayer of WS2" once returned the 6-atom 2H bulk cell —
+    exactly what this gate prevents).
     """
     if source.kind != "formula":
-        return False
-    squashed = [_2d_squash(source.value)]
-    if source.polymorph_hint is not None:
-        squashed.append(_2d_squash(source.polymorph_hint))
-    asked_for_2d = squashed[0] == "graphene" or any(
-        keyword in text for text in squashed for keyword in _2D_KEYWORDS
-    )
-    if not asked_for_2d:
-        return False
-    return _2d_base_name(source.value) in _2D_KEYS
+        return None
+    bulk_name = _strip_layer_phrases(source.value)
+    if not bulk_name:
+        # The value was only layer words ("a monolayer") — no material.
+        return None
+    texts = [source.value]
+    if source.polymorph_hint:
+        texts.append(source.polymorph_hint)
+    joined = " ".join(texts).lower()
+    match = _LAYER_COUNT_RE.search(joined)
+    if match:
+        return int(match.group(1)), bulk_name
+    for word_re, count in _LAYER_WORDS:
+        if word_re.search(joined):
+            return count, bulk_name
+    squashed = _2d_squash(joined)
+    if any(keyword in squashed for keyword in _LAYER_GENERIC_KEYWORDS):
+        return 1, bulk_name
+    if _2d_squash(source.value) == "graphene":
+        return 1, bulk_name
+    return None
 
 
 # --- prototype fit for formulas with no Materials Project entry (AGENTS.md §5.7) ---------
@@ -627,6 +683,139 @@ def _prototype_for_formula(
     return candidates[0] if len(candidates) == 1 else None
 
 
+# --- 2D layer requests: bulk first, then geom.extract_layers (task 11) ------------------
+
+
+def _bulk_source_for_layer(source: Source, bulk_name: str) -> Source:
+    """The BULK ``Source`` to resolve before extracting layers.
+
+    ``"graphene"`` / ``"graphite"`` are names, not formulas: both map to
+    elemental carbon pinned to the graphite polymorph (spacegroup 194), so
+    the Materials Project query returns the layered parent. Any other bulk
+    name keeps the user's formula; the polymorph hint survives with the
+    layer words stripped (``"2H-MoS2 monolayer"`` -> ``"2H-MoS2"``), and a
+    hint that strips to nothing cannot ask for hint-matching, so the
+    selection falls back to ``ground_state``.
+    """
+    key = _2d_squash(bulk_name)
+    if key in _BULK_OF_2D_NAME:
+        value, hint = _BULK_OF_2D_NAME[key]
+        return Source(kind="formula", value=value, polymorph_hint=hint)
+    hint = (
+        _strip_layer_phrases(source.polymorph_hint) if source.polymorph_hint else ""
+    )
+    return Source(
+        kind="formula",
+        value=bulk_name,
+        polymorph_hint=hint or None,
+        selection=source.selection if hint else "ground_state",
+    )
+
+
+def _resolve_layer_request(
+    source: Source, n_layers: int, bulk_name: str, cell: str
+) -> tuple[Structure, Optional[str], list[str]]:
+    """Resolve a monolayer / bilayer / N-layer request (task 11, SPEC §2).
+
+    1. Resolve the **bulk** material first via Materials Project (the
+       requested cell setting applies to the *bulk* — a conventional cell
+       keeps every stacking layer visible). No prototype guess is made
+       for the bulk: the wrong bulk means the wrong layer.
+    2. Cut ``n_layers`` consecutive layers with :func:`geom.extract_layers`
+       (layer normal rotated onto z, ``c`` = stack thickness + vacuum,
+       vacuum :data:`_2D_VACUUM_ANG` along c). A source that is *already*
+       a single 2D layer is not re-cut: the extraction only resets the
+       vacuum, and the assumption says so.
+    3. A structure with no bonded 2D component (a 3D bulk) has no layer to
+       extract: raise a ``ValueError`` starting with ``"clarifying_question:"``
+       that suggests a slab — the Miller-index cut is the right tool for
+       3D materials.
+    4. When Materials Project has no bulk entry, the built-in 2D prototypes
+       (:data:`_2D_KEYS` — graphene, MoS2, hBN) build the *monolayer*
+       fallback; every other material raises a clarifying question.
+
+    Every reported fact (layer count, thickness, vacuum, in-plane lattice)
+    is measured by :mod:`app.geom` from the final structure — never copied
+    from the intent (SPEC §1: the intent is never a source of facts).
+    """
+    assumptions: list[str] = []
+    bulk_source = _bulk_source_for_layer(source, bulk_name)
+    try:
+        bulk, mp_id = mp_client.get_structure(bulk_source, cell)
+    except ValueError as exc:
+        key = _2d_squash(bulk_name)
+        if n_layers == 1 and key in _2D_KEYS:
+            structure = prototypes.build_2d(key)
+            assumptions.append(
+                f"Materials Project had no bulk entry for {source.value!r}; "
+                f"built the {key} monolayer from the built-in 2D prototype "
+                f"with at least {_2D_VACUUM_ANG:g} Å vacuum along c"
+            )
+            if cell != "as_is":
+                assumptions.append(
+                    f"kept the monolayer cell as-is; the requested {cell!r} "
+                    "cell conversion was skipped to preserve the vacuum "
+                    "along c"
+                )
+            return structure, None, assumptions
+        raise ValueError(
+            "clarifying_question: Materials Project has no bulk entry for "
+            f"{bulk_name!r} to extract {n_layers} layer(s) from; which bulk "
+            "material did you mean (a formula, an mp-id, or a polymorph "
+            "name)?"
+        ) from exc
+
+    components = geom.bonded_components(bulk)
+    if not any(c.dimensionality == 2 for c in components):
+        raise ValueError(
+            "clarifying_question: "
+            f"{bulk.composition.reduced_formula} is not a layered material "
+            "(its bond graph is 3D), so no layer can be extracted. Would a "
+            "surface slab — a Miller-index cut with a chosen thickness and "
+            "vacuum — work instead? If so, which orientation?"
+        )
+    if mp_id:
+        assumptions.append(
+            f"bulk structure from Materials Project entry {mp_id}"
+        )
+    already_single_layer = (
+        n_layers == 1
+        and all(c.dimensionality == 2 for c in components)
+        and geom.layer_stats(bulk).n_layers == 1
+    )
+    try:
+        extraction = geom.extract_layers(bulk, n=n_layers, vacuum=_2D_VACUUM_ANG)
+    except ValueError as exc:
+        raise ValueError(
+            f"clarifying_question: cannot extract {n_layers} layer(s) from "
+            f"{bulk_name!r}: {exc}"
+        ) from exc
+    if already_single_layer:
+        assumptions.append(
+            "the source is already a single 2D layer; only the vacuum along "
+            f"c was set (measured {extraction.vacuum_A:.2f} Å)"
+        )
+    else:
+        assumptions.append(
+            f"extracted {n_layers} layer(s) of "
+            f"{bulk.composition.reduced_formula} from the bulk cell "
+            f"(measured {extraction.n_layers} layer(s) in the final cell)"
+        )
+    assumptions.append(
+        f"Measured layer stack: {extraction.n_layers} layer(s), "
+        f"{extraction.nsites} atoms, thickness {extraction.thickness_A:.2f} Å, "
+        f"{extraction.vacuum_A:.2f} Å vacuum along c, "
+        f"a={extraction.a_A:.3f} Å, b={extraction.b_A:.3f} Å, "
+        f"gamma={extraction.gamma_deg:.2f}°"
+    )
+    if cell != "as_is":
+        assumptions.append(
+            f"kept the extracted layer cell as-is; the requested {cell!r} "
+            "cell conversion was skipped to preserve the vacuum along c"
+        )
+    return extraction.structure, mp_id, assumptions
+
+
 # --------------------------------------------------------------------------------------
 # Source resolution
 # --------------------------------------------------------------------------------------
@@ -651,11 +840,16 @@ def resolve_source(
       padding assumption is *not* added here — :func:`build` records the
       effective padding once the final box (default or last
       ``box_molecule`` op) is known.
-    * formula naming a 2D material (graphene, MoS2, hBN/BN) ->
-      :func:`prototypes.build_2d` with vacuum enforced along c. Cell
-      conversion is deliberately skipped: reorienting a monolayer cell could
-      move the vacuum off the c axis, so the request is honoured as ``as_is``
-      and the skip is recorded as an assumption.
+    * formula with a 2D layer request ("monolayer of WS2", "bilayer",
+      "N-layer", "graphene") -> :func:`_resolve_layer_request`: resolve the
+      BULK source first, then cut the layers with
+      :func:`geom.extract_layers` (task 11) — normal along z, vacuum along
+      c, measured facts from :mod:`app.geom`. A 3D (non-layered) bulk
+      raises a clarifying question suggesting a slab; a Materials Project
+      miss falls back to the built-in 2D prototypes (graphene, MoS2, hBN)
+      for monolayers. Cell conversion of the extracted layer is
+      deliberately skipped: reorienting the cell could move the vacuum off
+      the c axis, so the skip is recorded as an assumption.
     * ``formula`` -> :func:`mp_client.get_structure` **first**. On success the
       MP structure is used and prototypes are never touched. If MP raises
       ``ValueError`` (no entry), the formula falls back to a prototype chosen
@@ -708,18 +902,10 @@ def resolve_source(
         structure = prototypes.build_molecule(source.value)
         return structure, mp_id, assumptions
 
-    if _is_2d_source(source):
-        structure = prototypes.build_2d(_2d_base_name(source.value))
-        assumptions.append(
-            f"interpreted {source.value!r} as the 2D monolayer; built with at "
-            f"least {_2D_VACUUM_ANG:g} Å vacuum along c"
-        )
-        if cell != "as_is":
-            assumptions.append(
-                f"kept the monolayer cell as-is; the requested {cell!r} cell "
-                "conversion was skipped to preserve the vacuum along c"
-            )
-        return structure, mp_id, assumptions
+    layer_request = _layer_request(source)
+    if layer_request is not None:
+        n_layers, bulk_name = layer_request
+        return _resolve_layer_request(source, n_layers, bulk_name, cell)
 
     if source.kind == "formula":
         try:
