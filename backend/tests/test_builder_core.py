@@ -13,7 +13,7 @@ import random
 import pytest
 from pymatgen.core import Structure
 
-from app import builder, mp_client
+from app import builder, geom, mp_client
 from app.intent import (
     Intent,
     SlabOp,
@@ -605,7 +605,10 @@ def test_measured_final_structure_note_follows_operations():
     assert f"a={a:.3f}" in note  # 3x the conventional a
 
 
-def test_measured_slab_note_reports_layers_and_vacuum():
+def test_measured_slab_note_reports_one_connected_sheet():
+    # Bonded-sheet semantics (SPEC_STRUCTURES_V2 §3): the note counts 2D
+    # bonded components — one connected sheet — never distinct atomic
+    # planes (the old z-bucket count called this slab "16 layers").
     out = builder.build(
         tio2_intent(
             cell="conventional",
@@ -615,11 +618,17 @@ def test_measured_slab_note_reports_layers_and_vacuum():
         )
     )
     note = next(a for a in out.assumptions if a.startswith("Measured slab:"))
-    _, gap = slab_thickness_gap(out.structure)
-    # Layer count: distinct z coordinates grouped at 0.5 A.
-    z = [site.coords[2] for site in out.structure]
-    layers = len({round(zi / 0.5) for zi in z})
-    assert f"{layers} atomic layers" in note
+    # Vacuum along the true c* normal, wrap-around included — the same
+    # measurement validate.py enforces (SPEC_STRUCTURES_V2 §4). The naive
+    # Cartesian-z gap (lattice.c - z extent) misreads this slab as 20.81 Å
+    # because a/b are tilted (alpha ≈ 94°), so the surface normal is c*,
+    # not z; the true normal gap is smaller and the note reports it.
+    gap = geom.measure_vacuum(out.structure, geom.c_star_normal(out.structure.lattice))
+    assert 15.0 <= gap  # at least the requested vacuum
+    # Layer count from the bond graph, not from clustering atom heights.
+    layers = geom.layer_stats(out.structure).n_layers
+    assert layers == 1  # layer_stats returns 1: the slab is one connected sheet
+    assert f"{layers} connected sheet" in note
     assert f"{gap:.2f} Å vacuum along c" in note
 
 

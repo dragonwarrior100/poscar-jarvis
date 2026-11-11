@@ -4,6 +4,12 @@ Pure, fully tested measurement code: bonding, vacuum, layers, image
 distances. Nothing here mutates a structure, reads an intent, or calls the
 network — every number is measured from the structure itself.
 
+Bonding uses two engines: the covalent-radius **cutoff** engine is the
+default for every structure, and ``CrystalNN`` is only a *fallback*,
+consulted when the cutoff result is suspect (missing covalent radii, no
+bonds at all) and the cell is small enough (see
+``bonding.CRYSTALNN_MAX_SITES``).
+
 Modules:
     bonding: ``bonded_components`` (periodic bond-graph components with
         dimensionality and layer normals), ``layer_normal``.

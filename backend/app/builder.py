@@ -72,7 +72,7 @@ try:  # optional at import time so /healthz stays alive without it
 except ImportError:  # pragma: no cover - depends on the image contents
     _HAVE_INTERSTITIAL_GENERATOR = False
 
-from app import mp_client, prototypes, validate
+from app import geom, mp_client, prototypes, validate
 from app.intent import (
     BoxMoleculeOp,
     Intent,
@@ -1210,10 +1210,6 @@ def apply_operation(
 # measurement, the measurement wins and a warning is added.
 # --------------------------------------------------------------------------------------
 
-#: Bucket width (Å) for the measured slab layer count: z coordinates are
-#: grouped at this granularity, so atoms within 0.5 Å count as one layer.
-_LAYER_BUCKET_ANG = 0.5
-
 #: Vacuum along c above which the measured-facts note reports the slab
 #: geometry (layer count + vacuum) even without an explicit slab op — 2D
 #: monolayers and boxed molecules also carry vacuum along c.
@@ -1232,18 +1228,6 @@ _LAYERS_IN_NOTE_RE = re.compile(r"(\d+)\s*layers?\b")
 #: A number immediately followed by an angstrom unit (Å / å / angstrom(s) /
 #: bare capital A) in an assumption.
 _VACUUM_IN_NOTE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:Å|å|[Aa]ngstroms?|A\b)")
-
-
-def _layer_count(structure: Structure, bucket: float = _LAYER_BUCKET_ANG) -> int:
-    """Distinct atomic layers along c: Cartesian z grouped at 0.5 Å.
-
-    Two atoms whose z coordinates round into the same 0.5 Å bucket belong to
-    one layer. Read-only: the structure is never modified.
-    """
-    z = structure.cart_coords[:, 2]
-    if z.size == 0:  # pragma: no cover - the validator rejects empty structures
-        return 0
-    return len({int(round(float(zi) / bucket)) for zi in z})
 
 
 def _measured_facts(
@@ -1274,11 +1258,15 @@ def _measured_facts(
         )
     ]
     measured: dict[str, float] = {"nsites": float(n)}
-    vacuum = validate._vacuum_gap_along_c(structure)
+    # Slab vacuum along c* (the surface normal for every slab this app cuts),
+    # wrap-around included — the same measurement validate.py uses.
+    vacuum = geom.measure_vacuum(structure, geom.c_star_normal(structure.lattice))
     if is_slab or vacuum > _REPORT_VACUUM_ABOVE_ANG:
-        layers = _layer_count(structure)
+        # 2D bonded components, never a clustering of atom heights: a slab
+        # is one connected sheet even though its atoms span many planes.
+        layers = geom.layer_stats(structure).n_layers
         notes.append(
-            f"Measured slab: {layers} atomic layers, {vacuum:.2f} Å vacuum along c."
+            f"Measured slab: {layers} connected sheet, {vacuum:.2f} Å vacuum along c."
         )
         measured["layers"] = float(layers)
         measured["vacuum"] = vacuum

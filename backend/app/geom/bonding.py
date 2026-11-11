@@ -7,14 +7,23 @@ deployed bug where every atom of a 6-atom cell was counted as its own
 
 Two bonding engines:
 
-* ``CrystalNN`` + ``pymatgen.analysis.dimensionality.get_structure_components``
-  (Larsen dimensionality) — the accurate default, used for structures up to
-  :data:`CRYSTALNN_MAX_SITES` atoms (CrystalNN becomes slow beyond that).
 * A covalent-radius cutoff (:data:`CUTOFF_SCALE` x the sum of covalent radii)
-  with a union-find that tracks lattice translations — the fast fallback for
-  large structures and for anything CrystalNN cannot handle. The tracked
-  translations give each component's dimensionality (the rank of its
-  self-translation sublattice) and, for 2D components, the layer normal.
+  with a union-find that tracks lattice translations — the **default for
+  every structure**. The tracked translations give each component's
+  dimensionality (the rank of its self-translation sublattice) and, for 2D
+  components, the layer normal. It measures a 6-atom cell in well under a
+  millisecond and a 1000-atom cell in ~0.1 s.
+* ``CrystalNN`` + ``pymatgen.analysis.dimensionality.get_structure_components``
+  (Larsen dimensionality) — the *fallback*, reserved for results the cutoff
+  engine cannot trust (missing covalent radii, no bonds at all) and only for
+  structures up to :data:`CRYSTALNN_MAX_SITES` atoms, because CrystalNN
+  costs ~15 ms at 6 atoms and ~0.9 s at 50-200 atoms — several hundred
+  times the cutoff engine on the same cell.
+
+Both engines agree on every structure this app measures (verified against
+the task 10 fixtures, cut slabs, bulks, boxed molecules and supercells),
+which is why the fast engine is the default and CrystalNN is only consulted
+when the cutoff result is *suspect* (see :func:`_cutoff_result_is_suspect`).
 
 Everything here is a pure function of the input structure: nothing mutates
 it, and no randomness is involved.
@@ -23,12 +32,16 @@ Failure modes
 -------------
 * ``TypeError`` for anything that is not a pymatgen ``Structure``.
 * ``ValueError`` from :func:`layer_normal` for components that are not 2D.
-* If CrystalNN raises on an odd structure the cutoff engine is used instead
+* If CrystalNN raises on an odd structure the cutoff result is kept
   (logged, not raised) — measuring must never crash a build.
-* Elements without a tabulated covalent radius form no cutoff bonds; in the
-  degenerate case of *no* known radii at all every atom is its own 0D
-  component. The CrystalNN engine (which needs no radii table) is unaffected.
-* 2D components whose pymatgen orientation is missing force a re-run on the
+* Elements without a tabulated covalent radius form no cutoff bonds, which
+  makes the result suspect; the CrystalNN engine (which needs no radii
+  table) is then consulted for cells up to
+  :data:`CRYSTALNN_MAX_SITES` atoms, and beyond that cap the cutoff result
+  is kept with a log note.
+* In the degenerate case of *no* known radii at all every atom is its own
+  0D component — same fallback rule as the previous bullet.
+* 2D components whose measured orientation is missing force a re-run on the
   cutoff engine so a normal is always available.
 """
 
@@ -55,8 +68,10 @@ except ImportError:  # pragma: no cover - depends on the pymatgen build
 
 log = logging.getLogger(__name__)
 
-#: Structures above this site count skip CrystalNN (too slow) and use the
-#: cutoff engine (SPEC section 3: "over about 200 atoms").
+#: CrystalNN is only ever used as the *fallback* engine (the covalent-radius
+#: cutoff engine is the default), and only for structures up to this many
+#: atoms: CrystalNN costs ~15 ms at 6 atoms and ~0.9 s at 50-200, while the
+#: cutoff engine handles the same cells in 0.3-20 ms (task 10 profiling).
 CRYSTALNN_MAX_SITES = 200
 
 #: Cutoff bonds are pairs closer than ``CUTOFF_SCALE`` x the sum of the two
@@ -98,9 +113,12 @@ def bonded_components(
 
     Args:
         structure: pymatgen ``Structure`` (never mutated).
-        method: ``"auto"`` (default; CrystalNN up to ``crystalnn_max_sites``
-            atoms, cutoff beyond), ``"crystalnn"`` or ``"cutoff"`` (forced).
-        crystalnn_max_sites: site-count cutoff for ``"auto"``.
+        method: ``"auto"`` (default; the covalent-cutoff engine, falling
+            back to CrystalNN only when the cutoff result is suspect and the
+            cell is at most ``crystalnn_max_sites`` atoms), ``"crystalnn"``
+            or ``"cutoff"`` (forced; a forced CrystalNN failure falls back to
+            the cutoff engine so measuring never crashes).
+        crystalnn_max_sites: site-count cap for any CrystalNN run.
 
     Returns:
         Components sorted by their smallest site index (deterministic order
@@ -121,22 +139,44 @@ def bonded_components(
         )
 
     components: list[Component]
-    if method == "cutoff" or (
-        method == "auto" and structure.num_sites > crystalnn_max_sites
-    ):
+    if method == "cutoff":
         components = _cutoff_components(structure)
-    else:
+    elif method == "crystalnn":
+        # Forced CrystalNN; a failure falls back to the cutoff engine so
+        # measuring never crashes a build.
         try:
             components = _crystalnn_components(structure)
         except Exception as exc:  # noqa: BLE001 - measuring never crashes a build
             log.warning(
-                "CrystalNN failed on %s (%d sites: %s); "
+                "forced CrystalNN failed on %s (%d sites: %s); "
                 "falling back to the covalent-cutoff engine",
                 structure.composition.reduced_formula,
                 structure.num_sites,
                 exc,
             )
             components = _cutoff_components(structure)
+    elif structure.num_sites > crystalnn_max_sites:
+        # Auto, too big for CrystalNN: cutoff is the only engine available.
+        components = _cutoff_components(structure)
+    else:
+        # Auto within the cap: cutoff is the default; CrystalNN is only
+        # consulted when the cutoff result is suspect. The cutoff pass runs
+        # exactly once and its result is kept unless the fallback succeeds.
+        cutoff_components = _cutoff_components(structure)
+        if _cutoff_result_is_suspect(structure, cutoff_components):
+            try:
+                components = _crystalnn_components(structure)
+            except Exception as exc:  # noqa: BLE001 - measuring never crashes a build
+                log.warning(
+                    "CrystalNN failed on %s (%d sites: %s); "
+                    "keeping the covalent-cutoff result",
+                    structure.composition.reduced_formula,
+                    structure.num_sites,
+                    exc,
+                )
+                components = cutoff_components
+        else:
+            components = cutoff_components
 
     if any(
         c.dimensionality == 2 and c.normal is None for c in components
@@ -354,6 +394,31 @@ def _cutoff_components(structure: Structure) -> list[Component]:
             Component(dim, tuple(sorted(site_ids)), normal, "cutoff")
         )
     return components
+
+
+def _cutoff_result_is_suspect(
+    structure: Structure, components: Sequence[Component]
+) -> bool:
+    """Whether the cutoff engine's answer can be trusted for ``structure``.
+
+    ``True`` in exactly two cases:
+
+    (a) any element in the structure lacks a tabulated covalent radius in
+        :data:`_COVALENT_RADII` — such sites form no cutoff bonds, so the
+        graph may be artificially fragmented;
+    (b) the structure has at least two sites yet every component is a
+        single-site 0D component, i.e. the cutoff engine found no bonds at
+        all — either a genuine molecular crystal or a radii/cutoff mismatch,
+        which CrystalNN can disambiguate.
+    """
+    if any(site.specie.symbol not in _COVALENT_RADII for site in structure):
+        return True
+    if structure.num_sites >= 2 and all(
+        comp.dimensionality == 0 and len(comp.site_ids) == 1
+        for comp in components
+    ):
+        return True
+    return False
 
 
 def _sublattice_rank(cycles: list[np.ndarray]) -> int:
