@@ -76,7 +76,18 @@ run_agent() {  # args: prompt logfile. Runs the agent in its own process group w
   wait "$pid" 2>/dev/null
 }
 
+on_branch_or_die() {  # refuse to commit or reset anywhere except the overnight branch
+  local now; now=$(git branch --show-current)
+  if [ "$now" != "$BR" ]; then
+    log "SAFETY STOP: current branch is '$now' but the runner expects '$BR'. NOT committing or resetting anything."
+    echo "| (stopped) | branch changed during the run | | | |" >> "$OUT/SUMMARY.md"
+    exit 2
+  fi
+}
+
 save_failed() {  # args: task attempt reason before_commit
+  on_branch_or_die
+  git add -A
   git commit -qm "FAILED attempt $1 a$2: $3" --no-verify >/dev/null 2>&1
   git branch -f "fail/$STAMP-$1-a$2" >/dev/null 2>&1
   git reset -q --hard "$4"
@@ -113,6 +124,7 @@ for T in "$@"; do
     fi
     gate_check "$BC" "$BN" "$T"
     if [ -z "$GATE_FAIL" ]; then
+      on_branch_or_die
       git commit -qm "overnight: $T" --no-verify
       ok=1; log "$T passed the gates ($BN -> $GATE_P tests)"
     else
