@@ -1,0 +1,269 @@
+"""Build orchestration for the structure builder (task 11c)."""
+
+from __future__ import annotations
+
+import logging
+import random
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional, Union
+
+from pymatgen.core import Structure
+
+from app import geom, mp_client, prototypes, validate
+from app.intent import (
+    BoxMoleculeOp,
+    Intent,
+    InterstitialOp,
+    Operation,
+    PerturbOp,
+    SlabOp,
+    Source,
+    StrainOp,
+    SubstituteOp,
+    SupercellOp,
+    VacancyOp,
+)
+
+from app.builder.cell_ops import (
+    _CELLS,
+    _coerce_cell,
+    _convert_cell,
+    _apply_supercell,
+    _apply_strain,
+    _apply_perturb,
+)
+
+from app.builder.slab_ops import (
+    _SLABGEN_PARAMS,
+    _GET_SLABS_PARAMS,
+    _SLABGEN_HAS_SYMMETRIC,
+    _GET_SLABS_HAS_SYMMETRIZE,
+    _apply_slab,
+)
+
+from app.builder.defect_ops import (
+    _HAVE_INTERSTITIAL_GENERATOR,
+    _have_interstitial_generator,
+    _INTERSTITIAL_MIN_DIST_ANG,
+    _fraction_to_count,
+    _apply_substitute,
+    _apply_vacancy,
+    _interstitial_candidates,
+    _apply_interstitial,
+)
+
+from app.builder.molecule_ops import _apply_box_molecule
+
+from app.builder.facts import (
+    _REPORT_VACUUM_ABOVE_ANG,
+    _VACUUM_MISMATCH_TOL_ANG,
+    _ATOMS_IN_NOTE_RE,
+    _LAYERS_IN_NOTE_RE,
+    _VACUUM_IN_NOTE_RE,
+    _measured_facts,
+    _measured_fact_warnings,
+)
+
+from app.builder.resolve import resolve_source
+
+log = logging.getLogger(__name__)
+
+
+#: Upper bound for auto-generated seeds (returned so results are reproducible,
+#: AGENTS.md §4: "a fixed seed returned in the response").
+_SEED_MAX = 2**32
+
+
+@dataclass
+class BuildOutput:
+    """Everything one :func:`build` call produced.
+
+    ``assumptions`` start with the intent's own interpretation notes (shown to
+    the user, editable in the UI) followed by builder-added notes (which entry
+    was picked, which cell setting, ...) and ending with measured facts
+    computed from the final structure (formula, atom count, lattice
+    parameters; layer count and vacuum for slabs). ``warnings`` come from
+    :mod:`app.validate` plus builder-added notes whenever an intent
+    assumption contradicts the measured structure.
+    """
+
+    structure: Structure
+    mp_id: Optional[str] = None
+    assumptions: list[str] = field(default_factory=list)
+    seed: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+
+def _coerce_intent(intent: Union[Intent, dict[str, Any]]) -> Intent:
+    """Accept a validated ``Intent`` or a raw dict (validated on the spot)."""
+    if isinstance(intent, Intent):
+        return intent
+    if isinstance(intent, dict):
+        return Intent.model_validate(intent)
+    raise TypeError(
+        f"intent must be an Intent model or dict, got {type(intent).__name__}"
+    )
+
+
+def _coerce_op(op: Operation) -> Operation:
+    """Accept an operation model; a raw dict is validated through the union."""
+    if isinstance(
+        op,
+        (
+            SupercellOp,
+            SlabOp,
+            SubstituteOp,
+            VacancyOp,
+            InterstitialOp,
+            StrainOp,
+            PerturbOp,
+            BoxMoleculeOp,
+        ),
+    ):
+        return op
+    if isinstance(op, dict):
+        from pydantic import TypeAdapter
+
+        return TypeAdapter(Operation).validate_python(op)
+    raise TypeError(f"unsupported operation {op!r}")
+
+
+def apply_operation(
+    structure: Structure, op: Union[Operation, dict[str, Any]], rng: random.Random
+) -> Structure:
+    """Apply one operation, returning a new ``Structure`` (input untouched).
+
+    ``rng`` is the seeded generator shared by the whole build so random ops
+    (which site gets a vacancy, which site is doped, which void gets the
+    interstitial, how far each atom is perturbed) stay reproducible;
+    supercell, slab, strain and box_molecule are deterministic and do not
+    draw from it.
+    """
+    op = _coerce_op(op)
+    if not isinstance(structure, Structure):
+        raise TypeError(
+            f"structure must be a pymatgen Structure, got {type(structure).__name__}"
+        )
+    if isinstance(op, SupercellOp):
+        return _apply_supercell(structure, op)
+    if isinstance(op, SlabOp):
+        return _apply_slab(structure, op)
+    if isinstance(op, SubstituteOp):
+        return _apply_substitute(structure, op, rng)
+    if isinstance(op, VacancyOp):
+        return _apply_vacancy(structure, op, rng)
+    if isinstance(op, InterstitialOp):
+        return _apply_interstitial(structure, op, rng)
+    if isinstance(op, StrainOp):
+        return _apply_strain(structure, op)
+    if isinstance(op, PerturbOp):
+        return _apply_perturb(structure, op, rng)
+    if isinstance(op, BoxMoleculeOp):
+        return _apply_box_molecule(structure, op)
+    raise NotImplementedError(f"op '{op.op}' is not implemented")
+
+
+def build(
+    intent: Union[Intent, dict[str, Any]],
+    seed: Optional[int] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> BuildOutput:
+    """Build a structure from a validated intent.
+
+    * ``seed`` — ``None`` draws a fresh seed (returned in :attr:`BuildOutput.seed`
+      so the caller can reproduce the build); an explicit seed makes every
+      random choice downstream reproducible (AGENTS.md §4).
+    * ``progress`` — optional ``callback(stage_name)`` for coarse build
+      progress (Task 7 streaming). Called with
+      ``"querying_materials_project"`` just before source resolution,
+      ``"building_lattice"`` right after it, ``"applying_operations"`` before
+      the operation list runs and ``"validating"`` before final validation.
+      The callback must never raise; when ``None`` (the default) behaviour is
+      identical.
+    * Operations run **in list order**.
+    * ``assumptions`` are the intent's own notes followed by the builder's
+      resolution notes. For molecule sources the boxing assumption reports
+      the *effective* padding: the last ``box_molecule`` op's
+      ``padding_ang`` if one is present, otherwise the default
+      ``prototypes.MOLECULE_PADDING_ANG``. The list ends with **measured
+      facts** (formula, atom count, lattice parameters, and — for slabs or
+      any structure with > 5 Å vacuum along c — layer count and vacuum)
+      computed from the final structure, never copied from the intent.
+      Intent assumptions whose stated atom counts, layer counts or vacuum
+      contradict the measurement add a warning; the measured value wins.
+    * An intent carrying a ``clarifying_question`` is rejected: the question
+      must be answered before anything is built (AGENTS.md §4).
+    """
+    intent = _coerce_intent(intent)
+    if intent.clarifying_question is not None:
+        raise ValueError(
+            "intent carries a clarifying_question; answer it before building"
+        )
+    if seed is None:
+        seed = random.randrange(_SEED_MAX)
+    if not 0 <= seed < _SEED_MAX:
+        raise ValueError(f"seed must be in 0..{_SEED_MAX - 1}, got {seed}")
+    rng = random.Random(seed)
+
+    if progress is not None:
+        progress("querying_materials_project")
+    structure, mp_id, resolved = resolve_source(intent.source, intent.cell)
+    if progress is not None:
+        progress("building_lattice")
+    if progress is not None:
+        progress("applying_operations")
+    for op in intent.operations:
+        structure = apply_operation(structure, op, rng)
+
+    if intent.source.kind == "molecule":
+        # The molecule arrives boxed with the default padding; the final box
+        # is set by the last ``box_molecule`` op, if any. Record the
+        # effective padding instead of guessing it at resolution time.
+        box_ops = [op for op in intent.operations if isinstance(op, BoxMoleculeOp)]
+        padding = (
+            box_ops[-1].padding_ang if box_ops else prototypes.MOLECULE_PADDING_ANG
+        )
+        resolved.append(f"Boxed molecule with {padding:g} Å vacuum padding.")
+
+    # Track slab vacuum for final validation
+    slab_vacuum_ang = None
+    has_slab_op = False
+    for op in intent.operations:
+        if isinstance(op, SlabOp):
+            has_slab_op = True
+            slab_vacuum_ang = op.vacuum_ang
+
+    # Validate the final structure with slab_vacuum_ang if any slab op was applied
+    if progress is not None:
+        progress("validating")
+    warnings = validate.validate_structure(structure, slab_vacuum_ang=slab_vacuum_ang)
+
+    # Measured facts (Task 3): computed from the FINAL structure so reported
+    # numbers are never the LLM's guesses. Disagreements with the intent's
+    # own assumptions become warnings; the measured value wins.
+    measured_notes, measured = _measured_facts(structure, is_slab=has_slab_op)
+    resolved.extend(measured_notes)
+    warnings.extend(
+        _measured_fact_warnings(
+            intent.assumptions,
+            is_slab=has_slab_op,
+            measured=measured,
+        )
+    )
+
+    assumptions = list(intent.assumptions) + resolved
+    log.info(
+        "build finished: %s, %d sites, %d ops, seed=%d, mp_id=%s",
+        structure.composition.reduced_formula,
+        structure.num_sites,
+        len(intent.operations),
+        seed,
+        mp_id,
+    )
+    return BuildOutput(
+        structure=structure,
+        mp_id=mp_id,
+        assumptions=assumptions,
+        seed=seed,
+        warnings=warnings,
+    )
