@@ -11,6 +11,7 @@ BR="overnight-$STAMP"
 DEADLINE_HOURS="${DEADLINE_HOURS:-8}"
 PER_TASK_TIMEOUT="${PER_TASK_TIMEOUT:-5400}"
 OC_RUN="${OC_RUN:-opencode run --agent backend-coder --auto --archived --print-logs --log-level warn}"
+IDLE_SECS="${IDLE_SECS:-600}"
 MAX_FILES="${MAX_FILES:-60}"
 ALLOW_SAME_COUNT="${ALLOW_SAME_COUNT:-0}"
 START=$(date +%s)
@@ -53,6 +54,28 @@ gate_check() {  # args: before_commit before_count task
   fi
 }
 
+run_agent() {  # args: prompt logfile. Runs the agent in its own process group with an overall timeout and an idle watchdog.
+  local prompt="$1" lf="$2" pid start now last
+  : > "$lf"
+  setsid $OC_RUN "$prompt" > "$lf" 2>&1 &
+  pid=$!
+  start=$(date +%s)
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "${POLL_SECS:-10}"
+    now=$(date +%s)
+    last=$(stat -c %Y "$lf" 2>/dev/null || echo "$now")
+    if [ $(( now - start )) -gt "$PER_TASK_TIMEOUT" ]; then
+      log "task timeout after ${PER_TASK_TIMEOUT}s; killing the agent"
+      kill -TERM -- "-$pid" 2>/dev/null; sleep 3; kill -KILL -- "-$pid" 2>/dev/null; break
+    fi
+    if [ $(( now - last )) -gt "$IDLE_SECS" ]; then
+      log "no output for ${IDLE_SECS}s; killing the agent (it has finished or is stuck)"
+      kill -TERM -- "-$pid" 2>/dev/null; sleep 3; kill -KILL -- "-$pid" 2>/dev/null; break
+    fi
+  done
+  wait "$pid" 2>/dev/null
+}
+
 save_failed() {  # args: task attempt reason before_commit
   git commit -qm "FAILED attempt $1 a$2: $3" --no-verify >/dev/null 2>&1
   git branch -f "fail/$STAMP-$1-a$2" >/dev/null 2>&1
@@ -84,7 +107,7 @@ for T in "$@"; do
   while [ $attempt -le 2 ] && [ $ok -eq 0 ]; do
     PROMPT="Read tasks/$T.md and do exactly what it says. Rules for this unattended run: never ask questions (nobody is here); if you are blocked, write what blocked you to tasks/blocked_$T.md and stop. Do not modify or delete any existing test file; only add new test files. Do not edit tasks/, AGENTS.md, SPEC_*.md or .github/. Do not run git commit, git checkout, git switch or git push; the runner commits. Never read whole large files: use grep -n and read only the functions you need. Write tests with literal expectations, not values computed from the code under test. Before finishing run: cd backend && DEV_MOCK=1 ../.venv/bin/pytest -q -p no:warnings and print the final pytest line. $RETRY_NOTE"
     log "$T attempt $attempt: running"
-    timeout "$PER_TASK_TIMEOUT" $OC_RUN "$PROMPT" > "$OUT/$T.attempt$attempt.log" 2>&1
+    run_agent "$PROMPT" "$OUT/$T.attempt$attempt.log"
     if grep -qiE "sign-in has expired|authentication failed" "$OUT/$T.attempt$attempt.log"; then
       log "LOGIN EXPIRED, stopping. Run: opencode auth login voyager"; EXPIRED=1; break
     fi
@@ -104,7 +127,7 @@ for T in "$@"; do
     echo "| $T | PASSED | $BN -> $GATE_P | $attempt | $MIN |" >> "$OUT/SUMMARY.md"
   else
     echo "| $T | FAILED | $BN -> $BN | 2 | $MIN |" >> "$OUT/SUMMARY.md"
-    log "STOPPING: $T did not pass; later tasks may depend on it"; break
+    if [ "${CONTINUE_ON_FAIL:-0}" = "1" ]; then log "$T failed; continuing with the next task"; else log "STOPPING: $T did not pass; later tasks may depend on it"; break; fi
   fi
   [ $EXPIRED -eq 1 ] && break
 done
