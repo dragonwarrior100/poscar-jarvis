@@ -1,0 +1,4 @@
+# Task 12a: Check model, run_checks and the error checks
+Read tasks/task12_design.md fully. Do ONLY this part: the Check dataclass, run_checks with E001 to E005 (E002 needs W103's flag, so stub W103 as a boolean helper that returns False for now), the legacy wrapper validate_structure, BuildOutput.checks in builder/build.py and the checks field in main.py BuildResult. New tests in backend/tests/test_checks.py for E001 to E005 (mutation style). Existing tests must pass with no edits; if one fails, stop and tell the user. builder is a package: use grep -n and read only the functions you need. Do not read whole files.
+
+Standard footer: do not loosen or delete golden tests; if one fails, stop and tell the user. Run: cd backend && DEV_MOCK=1 ../.venv/bin/pytest -q. Any new dependency goes in backend/pyproject.toml. Report files changed, test count, and the output.
