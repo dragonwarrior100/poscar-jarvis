@@ -198,6 +198,10 @@ class BuildResult(ApiModel):
             "request with 422 instead of being reported here."
         )
     )
+    checks: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Validation checks (as_dict list).",
+    )
     narration: Narration = Field(description="One or two spoken-style sentences for speechSynthesis.")
     cif: Annotated[str, StringConstraints(min_length=1)] = Field(
         description="CIF for 3Dmol rendering only; the POSCAR is the download artifact."
@@ -420,6 +424,7 @@ def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
         mp_id=out.mp_id,
         assumptions=_dedupe_preserve_order(out.assumptions),
         warnings=_dedupe_preserve_order(out.warnings),
+        checks=[c.as_dict() if hasattr(c, "as_dict") else c for c in (out.checks or [])],
         narration=narration,
         cif=cif,
         seed=seed_used,

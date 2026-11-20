@@ -92,6 +92,7 @@ class BuildOutput:
     assumptions: list[str] = field(default_factory=list)
     seed: int = 0
     warnings: list[str] = field(default_factory=list)
+    checks: list[Any] = field(default_factory=list)
 
 
 def _coerce_intent(intent: Union[Intent, dict[str, Any]]) -> Intent:
@@ -233,10 +234,17 @@ def build(
             has_slab_op = True
             slab_vacuum_ang = op.vacuum_ang
 
-    # Validate the final structure with slab_vacuum_ang if any slab op was applied
+    # Validate the final structure with slab_vacuum_ang if any slab op was applied.
+    # run_checks (task 12) never raises for what it measures: the builder
+    # raises on the first blocking check, derives its warning strings from
+    # the non-blocking ones, and stores the full report for the API layer.
     if progress is not None:
         progress("validating")
-    warnings = validate.validate_structure(structure, slab_vacuum_ang=slab_vacuum_ang)
+    checks = validate.run_checks(structure, slab_vacuum_ang=slab_vacuum_ang)
+    for check in checks:
+        if check.severity == "error":
+            raise ValueError(check.message)
+    warnings = [c.message for c in checks if c.severity != "error"]
 
     # Measured facts (Task 3): computed from the FINAL structure so reported
     # numbers are never the LLM's guesses. Disagreements with the intent's
@@ -266,4 +274,5 @@ def build(
         assumptions=assumptions,
         seed=seed,
         warnings=warnings,
+        checks=checks,
     )
