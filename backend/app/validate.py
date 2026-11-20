@@ -57,7 +57,8 @@ that carries today's warning texts through the new machinery):
 * W105 — molecule bond length changed by more than 2% against
   ``molecule_reference``.
 * W106 — geometry was estimated (``geometry_estimated``), unrelaxed.
-* W107 — magnetic hint: molecular O2 (triplet) or transition metals.
+* W107 — magnetic hint: molecular O2 (triplet) or commonly magnetic
+  3d transition metals (V, Cr, Mn, Fe, Co, Ni).
 * I201 — DFT hints (info): a single k-point along every non-periodic
   direction, the W103 dipole advice, and ISPIN = 2 / MAGMOM when W107
   applies. Emitted only when at least one hint exists, after I900.
@@ -211,16 +212,15 @@ _W104_HIGH_FRAC = 1.4
 #: reference length.
 _W105_TOL_FRAC = 0.02
 
-#: W107 — d-block transition-metal symbols (the magnetic hint set):
-#: any of these in the composition suggests a spin-polarized
-#: calculation. Lanthanides/actinides are deliberately excluded —
-#: their magnetism is f-electron chemistry this app never builds.
-_TRANSITION_METALS: frozenset[str] = frozenset(
-    (
-        "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
-        "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd",
-        "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
-    )
+#: W107 — the commonly magnetic 3d metals. This is deliberately NOT
+#: the full d-block: only V, Cr, Mn, Fe, Co, Ni (the elements routinely
+#: treated as magnetic in DFT, e.g. V in VSe2) are listed, so that other
+#: transition metals such as Ti, Mo or W in e.g. TiO2 or MoS2 are
+#: intentionally excluded and do not produce spurious magnetic hints.
+#: Molecular O2 (a triplet in its ground state) is handled separately
+#: by the bonded-component scan below.
+_COMMONLY_MAGNETIC_3D_METALS: frozenset[str] = frozenset(
+    ("V", "Cr", "Mn", "Fe", "Co", "Ni")
 )
 
 #: The three severities a :class:`Check` may carry (SPEC §6).
@@ -1347,7 +1347,7 @@ def run_checks(
                         )
                     )
 
-        # --- W107: magnetic hints (molecular O2, transition metals) ---
+        # --- W107: magnetic hints (molecular O2, magnetic 3d metals) ---
         element_symbols = set(structure.composition.get_el_amt_dict())
         o2_atoms: list[int] = []
         if "O" in element_symbols:
@@ -1365,18 +1365,20 @@ def run_checks(
                         break
             except Exception as exc:  # noqa: BLE001 - hint, never fatal
                 log.debug("O2 detection failed: %s", exc)
-        transition_metals = sorted(element_symbols & _TRANSITION_METALS)
-        if o2_atoms or transition_metals:
+        magnetic_metals = sorted(
+            element_symbols & _COMMONLY_MAGNETIC_3D_METALS
+        )
+        if o2_atoms or magnetic_metals:
             w107_fired = True
             reasons: list[str] = []
             if o2_atoms:
                 reasons.append(
                     "molecular O2 present (a triplet in its ground state)"
                 )
-            if transition_metals:
+            if magnetic_metals:
                 reasons.append(
-                    "transition metal(s) present: "
-                    + ", ".join(transition_metals)
+                    "magnetic metal(s) present: "
+                    + ", ".join(magnetic_metals)
                 )
             checks.append(
                 Check(

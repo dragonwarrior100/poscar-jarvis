@@ -304,3 +304,47 @@ def test_validate_structure_legacy_raises_and_warns(
     warnings = validate.validate_structure(mos2_monolayer)
     assert isinstance(warnings, list)
     assert all(isinstance(w, str) for w in warnings)
+
+
+# ----------------------------------------------------------------------------------
+# W107 — magnetic hint (commonly magnetic 3d metals only)
+# ----------------------------------------------------------------------------------
+
+
+def test_w107_tio2_does_not_fire() -> None:
+    """TiO2 contains a transition metal (Ti) but not a magnetic one."""
+    tio2 = Structure(
+        Lattice.tetragonal(4.59, 2.96),
+        ["Ti", "Ti", "O", "O", "O", "O"],
+        [
+            [0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5],
+            [0.3, 0.3, 0.0],
+            [0.7, 0.7, 0.0],
+            [0.2, 0.8, 0.5],
+            [0.8, 0.2, 0.5],
+        ],
+    )
+    assert "W107" not in _codes(tio2)
+
+
+def test_w107_feo_fires() -> None:
+    """FeO contains Fe, a commonly magnetic 3d metal, so W107 fires."""
+    feo = Structure(
+        Lattice.cubic(4.33),
+        ["Fe", "Fe", "Fe", "Fe", "O", "O", "O", "O"],
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.5, 0.5],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+        ],
+    )
+    check = _find(feo, "W107")
+    assert check is not None, "expected W107 for a structure containing Fe"
+    assert check.severity == "warning"
+    assert "magnetic metal(s) present: Fe" in check.message

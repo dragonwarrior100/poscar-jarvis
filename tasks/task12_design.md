@@ -17,7 +17,7 @@
 
 ## Codes
 E001 overlap (below 0.6 x covalent sum or 0.7 A floor). E002 image distance: the smallest atom to periodic-image-atom distance for lattice shifts with a component along a NON-periodic direction; below 10 A (15 A when W103 applies, 12 A for molecule guest boxes). E003 layer count differs from intended or a layer is not one connected 2D component (geom.layer_stats). E004 element counts differ. E005 atom count above the limit or degenerate cell (volume <= 0, lattice vector < 1 A). E006 strain above the limit and not authorized.
-W101 strain above 2 percent per component. W102 in-plane angle outside 30 to 150 degrees. W103 asymmetric or polar (below). W104 interlayer distance below 0.75 or above 1.4 x vdW sum (geom.layer_stats gaps). W105 molecule bond length changed by more than 2 percent. W106 estimated, unrelaxed geometry. W107 magnetic hint (O2 triplet, transition metals). I201 DFT hints: 1 k-point along every non-periodic direction, ISPIN = 2 and a MAGMOM hint when W107 applies, the W103 dipole advice.
+W101 strain above 2 percent per component. W102 in-plane angle outside 30 to 150 degrees. W103 asymmetric or polar (below). W104 interlayer distance below 0.75 or above 1.4 x vdW sum (geom.layer_stats gaps). W105 molecule bond length changed by more than 2 percent. W106 estimated, unrelaxed geometry. W107 magnetic hint (O2 triplet, commonly magnetic 3d metals V/Cr/Mn/Fe/Co/Ni). I201 DFT hints: 1 k-point along every non-periodic direction, ISPIN = 2 and a MAGMOM hint when W107 applies, the W103 dipole advice.
 Order of evaluation: W103 first, because E002's threshold depends on it.
 
 ## W103

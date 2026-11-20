@@ -90,7 +90,7 @@ Every check returns {code, severity, message, measured, threshold, atoms}. The U
 | W104 | warning | interlayer distance below 0.75 x vdW sum (overlap) or above 1.4 x (detached) |
 | W105 | warning | molecule bond lengths changed by more than 2 percent |
 | W106 | warning | lattice, gap or geometry estimated and unrelaxed |
-| W107 | warning | magnetic hint (O2 is a triplet; transition metals) |
+| W107 | warning | magnetic hint (O2 is a triplet; commonly magnetic 3d transition metals such as V, Cr, Mn, Fe, Co, Ni) |
 | I201 | info | DFT hints: 1 k-point along vacuum directions, suggested DIPOL center, suggested MAGMOM |
 
 Testing rule for the checker: MUTATION TESTS. Take a good structure, corrupt it (move an atom into a neighbour, shrink the vacuum, merge two layers, bend a molecule), and assert the specific code fires. Tests written only against the code that was just written have already let bugs through twice.
