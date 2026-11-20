@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Annotated, Literal, Optional, Union
+from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import (
     BaseModel,
@@ -73,7 +73,10 @@ KNOWN_PROTOTYPES = {
 }
 
 Cell = Literal["conventional", "primitive", "as_is"]
-SourceKind = Literal["mp_id", "formula", "chemsys", "prototype", "molecule"]
+#: v1 source kinds plus the v2 kinds (SPEC_STRUCTURES_V2.md §4): ``registry`` is a
+#: material-registry entry id (backend/app/data/*.yaml), ``xyz`` is an uploaded or
+#: pasted xyz description. Neither needs kind-specific validation here.
+SourceKind = Literal["mp_id", "formula", "chemsys", "prototype", "molecule", "registry", "xyz"]
 Selection = Literal["ground_state", "lowest_ehull_matching_hint", "exact_id"]
 
 #: mp-id shape accepted on the wire. The canonical value is lowercase
@@ -138,6 +141,9 @@ class Source(_Strict):
     value: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     polymorph_hint: Optional[str] = None
     spacegroup: Optional[Union[str, int]] = None
+    #: v2 only (SPEC_STRUCTURES_V2.md §4): registry polytype, e.g. "1H" for MoS2.
+    #: Free-form on purpose: registry entries own the vocabulary (§7).
+    phase: Optional[str] = None
     elements_for_prototype: Optional[dict[str, str]] = None
     lattice_constant_ang: Optional[float] = Field(default=None, gt=0)
     selection: Selection = "ground_state"
@@ -451,11 +457,269 @@ class Intent(_Strict):
         return self
 
 
+# --------------------------------------------------------------------------------------
+# Intent v2 (SPEC_STRUCTURES_V2.md §4) — components, stacks, placements, alloys
+# --------------------------------------------------------------------------------------
+#
+# v2 addresses every component by a short ``id`` so refinements can edit one part
+# ("increase the gap between g and m to 3.5 A"). All id references are checked at the
+# root (IntentV2) so the error names the offending id; the sub-models stay reusable.
+# The GOOD example in tasks/task13.verify.py is the executable contract for this
+# section, together with SPEC §4.
+
+
+def _validate_miller_indices(value: list[int]) -> list[int]:
+    """Shared Miller-index rules (same bounds as the v1 SlabOp)."""
+
+    if len(value) != 3:
+        raise ValueError("miller must have exactly 3 indices")
+    if any(not -6 <= index <= 6 for index in value):
+        raise ValueError("each Miller index must be in -6..6")
+    if all(index == 0 for index in value):
+        raise ValueError("Miller indices cannot all be zero")
+    return value
+
+
+#: Short component id the LLM uses to address parts of the request ("g", "m", "o2").
+ComponentId = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+]
+
+
+class Component(_Strict):
+    """One named part of the request: slab, layer, molecule, ribbon, flake, ..."""
+
+    id: ComponentId
+    #: Free-form on purpose: new kinds arrive with later tasks (ribbons, flakes).
+    kind: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
+    source: Source
+    miller: Optional[list[int]] = None
+    n_layers: Optional[int] = Field(default=None, ge=1, le=100)
+    #: "auto" or a termination description; the builder owns the vocabulary.
+    termination: Optional[str] = Field(default=None, max_length=100)
+    #: Passivating species (e.g. "H") or null.
+    passivation: Optional[str] = Field(default=None, max_length=100)
+    fixed_bottom_layers: Optional[int] = Field(default=None, ge=1, le=100)
+    #: Periodicity along (a, b, c) of the component's own cell.
+    periodic: Optional[list[bool]] = None
+    #: Molecule orientation: "search" or a named orientation.
+    orientation: Optional[str] = Field(default=None, max_length=100)
+    #: Adsorption site: "search" or a named site.
+    site: Optional[str] = Field(default=None, max_length=100)
+
+    @field_validator("miller")
+    @classmethod
+    def _validate_miller(cls, value: Optional[list[int]]) -> Optional[list[int]]:
+        if value is None:
+            return value
+        return _validate_miller_indices(value)
+
+    @field_validator("periodic")
+    @classmethod
+    def _validate_periodic(cls, value: Optional[list[bool]]) -> Optional[list[bool]]:
+        if value is None:
+            return value
+        if len(value) != 3:
+            raise ValueError("periodic must have exactly 3 entries (a, b, c)")
+        return value
+
+
+class Interface(_Strict):
+    """How two stacked components meet. ``between`` ids are checked at the root."""
+
+    between: list[str]
+    #: Separation in Angstrom, or "auto" (builder picks, 3.3 A for vdW).
+    gap_A: Union[Annotated[float, Field(gt=0)], Literal["auto"]] = "auto"
+    #: In-plane fractional shift of the upper component, or "search".
+    shift_frac: Union[list[float], Literal["search"]] = "search"
+    twist_deg: float = 0.0
+
+    @field_validator("between")
+    @classmethod
+    def _validate_between(cls, value: list[str]) -> list[str]:
+        if len(value) != 2:
+            raise ValueError(
+                f"interface 'between' must name exactly 2 component ids (got {value!r})"
+            )
+        return value
+
+    @field_validator("shift_frac")
+    @classmethod
+    def _validate_shift_frac(
+        cls, value: Union[list[float], Literal["search"]]
+    ) -> Union[list[float], Literal["search"]]:
+        if isinstance(value, list) and len(value) != 2:
+            raise ValueError(
+                "shift_frac must have exactly 2 in-plane components (got {value!r})"
+            )
+        return value
+
+
+class MatchSpec(_Strict):
+    """Limits for the commensurate-cell search when stacking components."""
+
+    max_strain_pct: float = Field(default=5.0, gt=0, le=50)
+    #: §12: default cap 400 atoms, hard app cap 2000.
+    max_atoms: int = Field(default=400, ge=1, le=2000)
+    #: Component ids that may be strained to force a match; checked at the root.
+    strain_on: list[str] = Field(default_factory=list)
+
+
+class Stack(_Strict):
+    """A (possibly empty) vertical assembly of components, bottom to top."""
+
+    order: list[str] = Field(min_length=1)
+    interfaces: list[Interface] = Field(default_factory=list)
+    match: MatchSpec = Field(default_factory=MatchSpec)
+    vacuum_A: float = Field(default=20.0, gt=0)
+
+
+class Into(_Strict):
+    """Where a placement goes. ``interface`` ids are checked at the root."""
+
+    interface: list[str]
+
+    @field_validator("interface")
+    @classmethod
+    def _validate_interface(cls, value: list[str]) -> list[str]:
+        if len(value) != 2:
+            raise ValueError(
+                f"placement 'into.interface' must name exactly 2 component ids (got {value!r})"
+            )
+        return value
+
+
+class Coverage(_Strict):
+    """Adsorbate density."""
+
+    per_cell: int = Field(ge=1, le=256)
+
+
+class Placement(_Strict):
+    """Place a molecule component onto an interface. Ids are checked at the root."""
+
+    component: str
+    into: Into
+    coverage: Coverage
+    #: How many candidate orientations/sites the search may return.
+    candidates: Optional[int] = Field(default=None, ge=1, le=1000)
+
+
+class SublatticeSpec(_Strict):
+    """Which crystallographic site gets alloyed."""
+
+    element: str
+
+    @field_validator("element")
+    @classmethod
+    def _validate_element(cls, value: str) -> str:
+        return _normalize_element(value)
+
+
+class Alloy(_Strict):
+    """Substitutional alloy on one component's sublattice. Id checked at the root."""
+
+    component: str
+    sublattice: SublatticeSpec
+    #: Element -> fraction; keys are normalized and fractions must sum to 1.
+    species: dict[str, Annotated[float, Field(gt=0, le=1)]]
+    mode: Literal["sqs", "random"]
+    n_structures: Optional[int] = Field(default=None, ge=1, le=1000)
+    seed_base: Optional[int] = Field(default=None, ge=0)
+    shells: Optional[int] = Field(default=None, ge=1, le=10)
+
+    @field_validator("species")
+    @classmethod
+    def _validate_species(cls, value: dict[str, float]) -> dict[str, float]:
+        normalized: dict[str, float] = {}
+        for element, fraction in value.items():
+            symbol = _normalize_element(element)
+            if symbol in normalized:
+                raise ValueError(f"duplicate element {symbol!r} in alloy species")
+            normalized[symbol] = fraction
+        if abs(sum(normalized.values()) - 1.0) > 1e-3:
+            raise ValueError(
+                "alloy species fractions must sum to 1 (got "
+                f"{sum(normalized.values()):.4f})"
+            )
+        return normalized
+
+
+class IntentV2(_Strict):
+    """Root of the v2 intent (SPEC_STRUCTURES_V2.md §4).
+
+    ``components`` may be empty: a vague request becomes an intent with only a
+    ``clarifying_question`` (and low ``confidence``), never a guess.
+    """
+
+    schema_version: Literal[2] = 2
+    components: list[Component] = Field(default_factory=list, max_length=50)
+    stack: Optional[Stack] = None
+    placements: list[Placement] = Field(default_factory=list, max_length=50)
+    alloys: list[Alloy] = Field(default_factory=list, max_length=50)
+    #: v1 builder operations, applied after the v2 assembly (same discriminated union).
+    operations: list[Operation] = Field(default_factory=list, max_length=20)
+    #: Physicality-check overrides, e.g. {"min_image_distance_A": 10}.
+    checks: dict[str, Any] = Field(default_factory=dict)
+    output: Output = Field(default_factory=Output)
+    assumptions: list[Assumption] = Field(default_factory=list, max_length=20)
+    clarifying_question: Optional[ClarifyingQuestion] = None
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_references(self) -> "IntentV2":
+        ids = [component.id for component in self.components]
+        known = set(ids)
+        if len(known) != len(ids):
+            duplicates = sorted({cid for cid in ids if ids.count(cid) > 1})
+            raise ValueError(
+                f"duplicate component id(s): {', '.join(repr(d) for d in duplicates)}"
+            )
+
+        if self.stack is not None:
+            for cid in self.stack.order:
+                if cid not in known:
+                    raise ValueError(
+                        f"stack.order references unknown component id {cid!r}"
+                    )
+            for interface in self.stack.interfaces:
+                for cid in interface.between:
+                    if cid not in known:
+                        raise ValueError(
+                            f"stack interface references unknown component id {cid!r}"
+                        )
+            for cid in self.stack.match.strain_on:
+                if cid not in known:
+                    raise ValueError(
+                        f"match.strain_on references unknown component id {cid!r}"
+                    )
+
+        for placement in self.placements:
+            if placement.component not in known:
+                raise ValueError(
+                    f"placement references unknown component id {placement.component!r}"
+                )
+            for cid in placement.into.interface:
+                if cid not in known:
+                    raise ValueError(
+                        f"placement into.interface references unknown component id {cid!r}"
+                    )
+
+        for alloy in self.alloys:
+            if alloy.component not in known:
+                raise ValueError(
+                    f"alloy references unknown component id {alloy.component!r}"
+                )
+
+        return self
+
+
 __all__ = [
     "Cell",
     "ELEMENTS",
     "InterstitialOp",
     "Intent",
+    "IntentV2",
     "KNOWN_PROTOTYPES",
     "BoxMoleculeOp",
     "Operation",

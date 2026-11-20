@@ -184,6 +184,7 @@ def test_dumped_intent_always_contains_every_field():
         "value",
         "polymorph_hint",
         "spacegroup",
+        "phase",
         "elements_for_prototype",
         "lattice_constant_ang",
         "selection",
