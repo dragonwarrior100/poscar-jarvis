@@ -53,7 +53,14 @@ that carries today's warning texts through the new machinery):
   because it raises that limit to 15 Å.
 * W104 — interlayer distance (measured by :func:`app.geom.layers.
   layer_stats` gaps) below 0.75x or above 1.4x the van der Waals radii
-  sum of the nearest cross-layer contact.
+  sum of the nearest cross-layer contact. Fallback for a single bonded
+  2D component (two sheets that bonded together at a too-small gap
+  measure as one layer): a sheet at least 6 Å thick is split at the
+  internal gap (below half the cell height) whose two groups are each
+  at most 5 Å thick — monolayer-like, i.e. a genuine merged
+  van-der-Waals stack; a dense covalent slab leaves a thicker group at
+  every gap and never fires. Genuine monolayers (~3 Å) stay below the
+  entry gate and are never split.
 * W105 — molecule bond length changed by more than 2% against
   ``molecule_reference``.
 * W106 — geometry was estimated (``geometry_estimated``), unrelaxed.
@@ -118,6 +125,20 @@ Failure modes
 * The sparse-contact (``ratio > 1.5``) warning fires for legitimately sparse
   cells too (a lone atom in a big box, a stretched layer); it is advisory
   only, never blocking.
+* The W104 single-layer fallback tries every internal gap of the
+  sheet's projected band (below half the cell height) and splits only
+  at a gap whose two groups are each at most 5 Å thick — monolayer-like
+  groups, the signature of a merged van-der-Waals stack. This picks
+  the genuine inter-layer gap even when an intra-layer gap is nearly
+  as large (a MoS2 bilayer at a 1.5 Å gap: the inter-layer split
+  leaves two ~3.1 Å monolayers, the intra-layer splits leave a >5 Å
+  group), and a dense covalent slab (an oxide or perovskite surface
+  cut) leaves a thick group at every gap, so it never fires there.
+  Known limit, advisory only: a dense slab thin enough (~≤10 Å) that a
+  mid-slab split leaves two ≤5 Å halves is geometrically
+  indistinguishable from a merged bilayer by this gate and may still
+  fire; the named pair is then an ordinary covalent contact scored
+  against van der Waals radii.
 """
 
 from __future__ import annotations
@@ -207,6 +228,29 @@ _W103_SKEW_TOL_DEG = 1.0
 #: overlap, above 1.4x they look detached.
 _W104_LOW_FRAC = 0.75
 _W104_HIGH_FRAC = 1.4
+
+#: W104 fallback — a single bonded 2D component at least this thick (Å)
+#: is a *candidate* merged multi-layer sheet (e.g. a bilayer whose
+#: layers bonded at a too-small gap). A genuine monolayer (~3 Å) stays
+#: below the gate and is never split. Passing the gate alone is not
+#: enough: the sheet is only treated as merged when some internal gap
+#: splits it into two monolayer-like groups (both at most
+#: :data:`_W104_MONOLAYER_GROUP_MAX_THICKNESS_A` thick) — see below.
+_W104_MERGED_MIN_THICKNESS_A = 6.0
+
+#: W104 fallback — after splitting the candidate sheet at an internal
+#: gap, BOTH groups must be at most this thick (Å) for the split to
+#: count as a genuine merged van-der-Waals stack of monolayer-like
+#: sheets (each vdW monolayer is ~3 Å). A dense covalent slab (a
+#: perovskite or oxide surface cut) leaves at least one group thicker
+#: than this at every internal gap, so it is never split and never
+#: produces a spurious W104. Among qualifying gaps the split that
+#: makes both groups as thick as possible (the most monolayer-like,
+#: most balanced split) is chosen, so the scored contact is the true
+#: inter-layer one even when intra-layer gaps are nearly as large
+#: (MoS2: the intra-layer S-Mo projected gap 1.57 Å vs a 1.5 Å merged
+#: inter-layer gap).
+_W104_MONOLAYER_GROUP_MAX_THICKNESS_A = 5.0
 
 #: W105 — molecule bond-length tolerance, as a fraction of the
 #: reference length.
@@ -620,6 +664,162 @@ class Check:
             "threshold": self.threshold,
             "atoms": list(self.atoms) if self.atoms is not None else None,
         }
+
+
+def _w104_merged_layer_check(
+    structure: Structure, stats: LayerStats
+) -> Optional[Check]:
+    """W104 fallback for a single bonded 2D sheet that looks merged.
+
+    Two van der Waals sheets pushed so close together that they bond
+    (a MoS2 bilayer at a 1.5 Å gap) measure as ONE 2D component, so the
+    consecutive-layer W104 comparison has no layer pair to score. A
+    candidate is a single sheet at least
+    :data:`_W104_MERGED_MIN_THICKNESS_A` thick (a genuine monolayer
+    ~3 Å never reaches the gate). The candidate is then split at every
+    internal gap of its projected band along the layer normal (each
+    gap must stay below half the cell height, so the vacuum is never
+    picked), but it only counts as a *genuine merged van-der-Waals
+    stack* when some gap yields two groups that are each at most
+    :data:`_W104_MONOLAYER_GROUP_MAX_THICKNESS_A` thick — monolayer-like
+    sheets, not the thick halves a dense covalent slab (a perovskite or
+    oxide surface cut) would leave at every gap. Among qualifying gaps
+    the most balanced split (both groups as thick as possible) is
+    chosen, so the scored contact is the true inter-layer one even when
+    an intra-layer gap is nearly as large as the merged gap. The
+    minimum-image distance between the two groups is then scored with
+    the same W104 van der Waals thresholds
+    (:data:`_W104_LOW_FRAC` / :data:`_W104_HIGH_FRAC`), using the
+    radii of the nearest cross-group pair.
+
+    Args:
+        structure: the structure being checked (never mutated).
+        stats: its measured :class:`LayerStats` (callers pass the
+            ``n_layers == 1`` case; anything else is a caller bug).
+
+    Returns:
+        The fired :class:`Check`, or ``None`` when the sheet is a
+        genuine monolayer (below the thickness gate), has no internal
+        gap whose split leaves two monolayer-like groups (a dense
+        covalent slab — no spurious W104), or the nearest cross-group
+        pair has no tabulated van der Waals radius — a missing radius
+        skips the comparison, never fakes a warning.
+    """
+    layer = stats.layers[0]
+    if (
+        stats.normal is None
+        or stats.cell_height_A is None
+        or len(layer.site_ids) < 2
+        or layer.thickness_A < _W104_MERGED_MIN_THICKNESS_A
+    ):
+        return None
+    normal = np.asarray(stats.normal, dtype=float)
+    normal = normal / np.linalg.norm(normal)
+    height = float(stats.cell_height_A)
+    ids = list(layer.site_ids)
+    folded = np.mod(structure.cart_coords[ids] @ normal, height)
+    # Unwrap the sheet's band so the largest periodic gap (the vacuum)
+    # becomes the wrap gap: q then runs over [start, start + height)
+    # with the vacuum outside it — the same convention layer_stats
+    # measures thickness with, so a sheet straddling the cell boundary
+    # along the normal is still split correctly.
+    fs = np.sort(folded)
+    interior = np.diff(fs)
+    wrap_gap = fs[0] + height - fs[-1]
+    gaps = np.append(interior, wrap_gap)
+    vacuum = int(np.argmax(gaps))
+    start = float(fs[vacuum + 1]) if vacuum < fs.size - 1 else float(fs[0])
+    q = folded + np.where(folded < start, height, 0.0)
+    # Try every internal gap, capped below half the cell height so a
+    # small vacuum can never be mistaken for an internal gap. A gap
+    # qualifies only when BOTH split groups are monolayer-like (at most
+    # _W104_MONOLAYER_GROUP_MAX_THICKNESS_A thick): that is what
+    # separates a merged van-der-Waals stack (a bilayer of ~3 Å sheets)
+    # from a dense covalent slab, whose halves are thicker than any
+    # single vdW monolayer at every gap. Among qualifying gaps the most
+    # balanced split wins (largest thinner-group thickness, then the
+    # larger gap, then the earliest index — all deterministic), so the
+    # scored contact is the genuine inter-layer one even when an
+    # intra-layer gap is nearly as large as the merged gap.
+    order = np.argsort(q, kind="stable")
+    qs = q[order]
+    internal = np.diff(qs)
+    band_lo = float(qs[0])
+    band_hi = float(qs[-1])
+    best: Optional[tuple[tuple[float, float, float], int]] = None
+    for m in range(internal.size):
+        gap = float(internal[m])
+        if gap >= 0.5 * height:
+            continue
+        t_below = float(qs[m] - band_lo)
+        t_above = float(band_hi - qs[m + 1])
+        if (
+            t_below > _W104_MONOLAYER_GROUP_MAX_THICKNESS_A
+            or t_above > _W104_MONOLAYER_GROUP_MAX_THICKNESS_A
+        ):
+            continue
+        key = (min(t_below, t_above), gap, -float(m))
+        if best is None or key > best[0]:
+            best = (key, m)
+    if best is None:
+        return None
+    m = best[1]
+    cut = float(qs[m])
+    below = [ids[k] for k in range(len(ids)) if q[k] <= cut]
+    above = [ids[k] for k in range(len(ids)) if q[k] > cut]
+    frac = structure.frac_coords
+    dist = structure.lattice.get_all_distances(frac[below], frac[above])
+    flat = int(np.argmin(dist))
+    a, b = divmod(flat, dist.shape[1])
+    d = float(dist[a, b])
+    site_i = below[a]
+    site_j = above[b]
+    sym_i = structure[site_i].specie.symbol
+    sym_j = structure[site_j].specie.symbol
+    r_i = _vdw_radius(sym_i)
+    r_j = _vdw_radius(sym_j)
+    if r_i is None or r_j is None:
+        log.debug(
+            "W104 fallback skipped: no tabulated van der Waals radius "
+            "for the nearest cross-group pair %s-%s",
+            sym_i,
+            sym_j,
+        )
+        return None
+    vdw_sum = r_i + r_j
+    note = (
+        " (measured across the internal gap that splits a single bonded "
+        "sheet into two monolayer-like groups)"
+    )
+    if d < _W104_LOW_FRAC * vdw_sum:
+        return Check(
+            code="W104",
+            severity="warning",
+            message=(
+                f"interlayer distance {d:.3f} Å "
+                f"({sym_i}-{sym_j}, sites {site_i} and {site_j}) is "
+                f"below {_W104_LOW_FRAC:g}x the van der Waals radii "
+                f"sum ({vdw_sum:.2f} Å): the layers overlap" + note
+            ),
+            measured=d,
+            threshold=_W104_LOW_FRAC * vdw_sum,
+            atoms=[site_i, site_j],
+        )
+    if d > _W104_HIGH_FRAC * vdw_sum:
+        return Check(
+            code="W104",
+            severity="warning",
+            message=(
+                f"interlayer distance {d:.3f} Å "
+                f"({sym_i}-{sym_j}, sites {site_i} and {site_j}) is "
+                f"above {_W104_HIGH_FRAC:g}x the van der Waals radii "
+                f"sum ({vdw_sum:.2f} Å): the layers look detached" + note
+            ),
+            measured=d,
+            threshold=_W104_HIGH_FRAC * vdw_sum,
+            atoms=[site_i, site_j],
+        )
+    return None
 
 
 # --------------------------------------------------------------------------------------
@@ -1224,6 +1424,16 @@ def run_checks(
         # consecutive layer pair is compared against its van der Waals
         # radii sum. Below 0.75x the layers overlap; above 1.4x they
         # look detached. Pairs without tabulated radii are skipped.
+        # Fallback (n_layers == 1): two sheets that bonded together at a
+        # too-small gap measure as ONE layer, so a single sheet at least
+        # _W104_MERGED_MIN_THICKNESS_A thick is split at the internal
+        # gap whose groups are each at most
+        # _W104_MONOLAYER_GROUP_MAX_THICKNESS_A thick (monolayer-like —
+        # a genuine merged van-der-Waals stack) and the two groups
+        # scored with the same thresholds
+        # (_w104_merged_layer_check). Genuine monolayers (~3 Å) stay
+        # below the entry gate; dense covalent slabs have no
+        # monolayer-like split and never fire.
         if layer_measurement is not None and layer_measurement.n_layers >= 2:
             stats = layer_measurement
             frac = structure.frac_coords
@@ -1287,6 +1497,13 @@ def run_checks(
                             atoms=[site_i, site_j],
                         )
                     )
+        elif (
+            layer_measurement is not None
+            and layer_measurement.n_layers == 1
+        ):
+            merged = _w104_merged_layer_check(structure, layer_measurement)
+            if merged is not None:
+                checks.append(merged)
 
         # --- W105: molecule bond lengths vs the reference ---
         # Each reference bond "A-B" is measured as the shortest A-B
