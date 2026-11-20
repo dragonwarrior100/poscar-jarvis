@@ -64,7 +64,7 @@ from app.builder.facts import (
     _measured_fact_warnings,
 )
 
-from app.builder.resolve import resolve_source
+from app.builder.resolve import _layer_request, resolve_source
 
 log = logging.getLogger(__name__)
 
@@ -240,7 +240,39 @@ def build(
     # the non-blocking ones, and stores the full report for the API layer.
     if progress is not None:
         progress("validating")
-    checks = validate.run_checks(structure, slab_vacuum_ang=slab_vacuum_ang)
+    # Context for the validate.py checks that depend on intent (task 12):
+    # W103 (image separation along non-periodic directions) needs to know
+    # which directions are periodic, W105 needs the intended layer count,
+    # and W106 fires when the geometry was only estimated/unrelaxed.
+    if intent.source.kind == "formula":
+        try:
+            layer_request = _layer_request(intent.source)
+        except Exception:  # pragma: no cover - defensive: never fail a build
+            layer_request = None
+            log.warning("layer-request parsing failed; skipping layer checks")
+    else:
+        layer_request = None
+    is_molecule = intent.source.kind == "molecule"
+    if is_molecule:
+        periodic_flags: Optional[list[bool]] = None
+    elif has_slab_op or layer_request is not None:
+        periodic_flags = [True, True, False]
+    else:
+        periodic_flags = [True, True, True]
+    intended_layers = layer_request[0] if layer_request is not None else None
+    geometry_estimated = intent.source.kind == "prototype" or any(
+        "estimated" in note.lower()
+        or "unrelaxed" in note.lower()
+        or "prototype" in note.lower()
+        for note in resolved
+    )
+    checks = validate.run_checks(
+        structure,
+        slab_vacuum_ang=slab_vacuum_ang,
+        periodic=periodic_flags,
+        intended_layers=intended_layers,
+        geometry_estimated=geometry_estimated,
+    )
     for check in checks:
         if check.severity == "error":
             raise ValueError(check.message)

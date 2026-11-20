@@ -405,6 +405,9 @@ def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
     except llm.LLMError as exc:
         log.warning("narration failed: %s", exc)
         narration = f"Done. {structure.composition.reduced_formula}, {structure.num_sites} atoms. Ready to download."
+    # Defensive: Narration field caps at 1000 chars; long model output must not
+    # fail BuildResult validation.
+    narration = narration[:1000]
 
     lattice = LatticeParams(
         a=structure.lattice.a,

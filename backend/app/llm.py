@@ -779,7 +779,7 @@ def _mock_interpret(text: str) -> Intent:
 
 
 def _mock_narrate(summary: str) -> str:
-    return f"Done. {summary.rstrip('.')}. Ready to download."
+    return f"Done. {summary.rstrip('.')}. Ready to download."[:1000]
 
 
 # --------------------------------------------------------------------------------------
