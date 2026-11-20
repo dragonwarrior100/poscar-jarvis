@@ -7,6 +7,7 @@ must be kept in lockstep. Field names, nullability and the `seed` echo are part
 of that contract.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Annotated, Any, Callable
 
 from fastapi import FastAPI, HTTPException, Path as PathParam, Query as QueryParam
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -50,6 +52,11 @@ app = FastAPI(
 )
 
 DEV_MOCK = os.getenv("DEV_MOCK") == "1"
+
+#: Wall-clock budget (seconds) for a single storage read during download.
+#: Matches storage._STORAGE_TIMEOUT_S. On timeout the endpoint answers 504
+#: ("storage read timed out") so the client can retry; a missing key is 404.
+_DOWNLOAD_TIMEOUT_S = 10.0
 
 #: job_id doubles as an S3 path segment, so it must never contain a separator or dots.
 JOB_ID_PATTERN = r"^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$"
@@ -390,14 +397,25 @@ def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
 
     cif = str(CifWriter(structure))
     job_id = uuid.uuid4().hex
+    # Best-effort persistence (storage.put never raises for S3 problems, it
+    # returns False and keeps the payload in memory). If either artifact
+    # fails to land in S3 the build still succeeds, but the user is warned
+    # that the download link only works while this process is alive.
+    persisted = True
     try:
-        storage.put(f"poscars/{job_id}/POSCAR", poscar.encode())
-        storage.put(
+        ok_poscar = storage.put(f"poscars/{job_id}/POSCAR", poscar.encode())
+        ok_meta = storage.put(
             f"poscars/{job_id}/meta.json",
             json.dumps({"formula": structure.composition.reduced_formula}).encode(),
         )
-    except Exception as exc:  # noqa: BLE001
-        log.warning("failed to persist poscar %s: %s", job_id, exc)
+        persisted = bool(ok_poscar) and bool(ok_meta)
+    except Exception as exc:  # noqa: BLE001 - persistence must never fail a build
+        log.warning("failed to persist poscar %s: %s", job_id, type(exc).__name__)
+        persisted = False
+    if not persisted:
+        log.warning(
+            "poscar %s not persisted to S3; download only works in-process", job_id
+        )
 
     summary = _build_summary(intent, out, spacegroup)
     try:
@@ -408,6 +426,12 @@ def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
     # Defensive: Narration field caps at 1000 chars; long model output must not
     # fail BuildResult validation.
     narration = narration[:1000]
+
+    warnings = _dedupe_preserve_order(out.warnings)
+    if not persisted:
+        warnings.append(
+            "Failed to persist POSCAR to storage; download may be unavailable."
+        )
 
     lattice = LatticeParams(
         a=structure.lattice.a,
@@ -426,7 +450,7 @@ def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
         lattice=lattice,
         mp_id=out.mp_id,
         assumptions=_dedupe_preserve_order(out.assumptions),
-        warnings=_dedupe_preserve_order(out.warnings),
+        warnings=warnings,
         checks=[c.as_dict() if hasattr(c, "as_dict") else c for c in (out.checks or [])],
         narration=narration,
         cif=cif,
@@ -654,7 +678,7 @@ def candidates(
     tags=["data"],
     summary="Download the POSCAR for a finished build",
 )
-def download(
+async def download(
     job_id: Annotated[
         str,
         PathParam(
@@ -665,12 +689,32 @@ def download(
         ),
     ],
 ) -> PlainTextResponse:
-    data = storage.get(f"poscars/{job_id}/POSCAR")
-    if not data:
+    async def _load(key: str) -> bytes | None:
+        """Fetch a storage key with a hard wall-clock budget; None == missing.
+
+        A timeout (either the endpoint's own asyncio deadline or the storage
+        layer's wall-clock budget surfacing as StorageTimeout) becomes a 504:
+        the object may well exist, storage just did not answer in time. Any
+        other storage failure is logged sanitized and treated as a miss so
+        the caller answers 404.
+        """
+        try:
+            return await asyncio.wait_for(
+                run_in_threadpool(storage.get, key), timeout=_DOWNLOAD_TIMEOUT_S
+            )
+        except (asyncio.TimeoutError, storage.StorageTimeout):
+            log.warning("storage read timed out after %.1fs", _DOWNLOAD_TIMEOUT_S)
+            raise HTTPException(status_code=504, detail="storage read timed out")
+        except Exception as exc:  # noqa: BLE001 - storage failure == missing key
+            log.warning("storage read failed, treating as missing: %s", type(exc).__name__)
+            return None
+
+    data = await _load(f"poscars/{job_id}/POSCAR")
+    if data is None:
         raise HTTPException(status_code=404, detail="unknown or expired job_id")
     poscar = data.decode() if isinstance(data, (bytes, bytearray)) else str(data)
     formula = None
-    meta = storage.get(f"poscars/{job_id}/meta.json")
+    meta = await _load(f"poscars/{job_id}/meta.json")
     if meta:
         try:
             meta_obj = json.loads(meta.decode() if isinstance(meta, (bytes, bytearray)) else meta)
@@ -681,7 +725,7 @@ def download(
         formula = "structure"
     filename = f"POSCAR_{formula}_{job_id}"
     return PlainTextResponse(
-        poscar, headers={"Content-Disposition": f"attachment; filename={filename}"}
+        poscar, headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
 
