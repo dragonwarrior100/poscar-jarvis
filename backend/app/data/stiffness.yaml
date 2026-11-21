@@ -1,0 +1,6 @@
+stiffness:
+  graphene: 340
+  "h-BN": 270
+  MoS2: 130
+  WS2: 140
+  MoSe2: 105
