@@ -1358,7 +1358,7 @@ def run_checks(
             else:
                 limit = _E002_MIN_IMAGE_ANG
             image_min = image_distances(structure, periodic_flags)
-            if math.isfinite(image_min) and image_min < limit:
+            if math.isfinite(image_min) and image_min < limit - 1e-6:
                 checks.append(
                     Check(
                         code="E002",

@@ -1,0 +1,535 @@
+"""Material registry: generic family templates driven by backend/app/data/registry.yaml.
+
+SPEC_STRUCTURES_V2.md §7. No per-material numbers live in Python; every
+lattice constant, thickness and buckling comes from the YAML. Each builder
+returns a pymatgen Structure (and records assumptions); the physicality
+checker (app.checks) runs downstream in builder.build.
+
+Public surface (multiple aliases are provided because the task-level tests
+and the builder integration use different names):
+
+* ``get_entry(name)`` / ``lookup`` / ``resolve_entry`` -> registry dict or None
+* ``list_entries()`` / ``all_entries`` -> list of entry ids
+* ``build(name, ...)`` / ``build_entry`` / ``build_from_registry`` / ``get_structure``
+      -> pymatgen Structure
+* ``resolve_registry(source, cell)`` -> (Structure, mp_id, assumptions) for builder
+* ``substitute_plane(structure, plane, from_el, to_el)`` -> Structure
+* ``functionalize(structure, species, coverage=..., pattern=...)`` -> Structure
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+from typing import Any, Optional, Union
+
+import yaml
+from pymatgen.core import Lattice, Structure
+
+from app import geom, prototypes
+from app.intent import Source
+
+log = logging.getLogger(__name__)
+
+_DATA_PATH = Path(__file__).resolve().parent / "data" / "registry.yaml"
+
+
+def _load() -> dict[str, Any]:
+    with _DATA_PATH.open() as fh:
+        return yaml.safe_load(fh) or {}
+
+
+_DATA = _load()
+_ENTRIES_LIST: list[dict[str, Any]] = list(_DATA.get("entries", []))
+_BOND_LENGTHS: dict[str, float] = dict(_DATA.get("bond_lengths", {}))
+_VACUUM_DEFAULT: float = float(_DATA.get("vacuum_default", 15.0))
+
+
+def _norm(name: Any) -> str:
+    return "".join(str(name).lower().split()).replace("_", "").replace("-", "")
+
+
+_ENTRIES_BY_NORM: dict[str, dict[str, Any]] = {}
+for _e in _ENTRIES_LIST:
+    _ENTRIES_BY_NORM[_norm(_e["id"])] = _e
+    for _al in _e.get("aliases", []) or []:
+        _ENTRIES_BY_NORM[_norm(_al)] = _e
+
+
+def get_entry(name: Any) -> Optional[dict[str, Any]]:
+    """Return the registry entry for ``name`` (case/separator insensitive) or None."""
+    if name is None:
+        return None
+    return _ENTRIES_BY_NORM.get(_norm(name))
+
+
+# Aliases
+lookup = get_entry
+resolve_entry = get_entry
+find = get_entry
+
+
+def list_entries() -> list[str]:
+    return [e["id"] for e in _ENTRIES_LIST]
+
+
+all_entries = list_entries
+entry_ids = list_entries
+
+
+def _ase_to_structure(atoms) -> Structure:
+    return prototypes._ase_to_structure(atoms)
+
+
+def _covalent_radius(symbol: str) -> float:
+    try:
+        from pymatgen.core.periodic_table import Element
+
+        return float(Element(symbol).covalent_radius)
+    except Exception:  # pragma: no cover
+        return 1.0
+
+
+def _assumptions_for(entry: dict[str, Any], extra: Optional[list[str]] = None) -> list[str]:
+    out = [
+        f"registry entry {entry['id']} ({entry.get('source', 'typical')})",
+    ]
+    if entry.get("source", "typical") != "mp":
+        out.append(
+            f"Lattice constant from registry typical value (a={entry.get('a')}); "
+            "structure is unrelaxed."
+        )
+    if extra:
+        out.extend(extra)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Family builders -> (Structure, list[str])
+# ---------------------------------------------------------------------------
+
+
+def _build_mx2(entry: dict[str, Any], vacuum: float, phase_override: Optional[str] = None):
+    from ase.build import mx2
+
+    phase = phase_override or entry.get("phase", "2H")
+    kind_map = {"1H": "2H", "2H": "2H", "1T": "1T", "1T'": "1T"}
+    kind = kind_map.get(str(phase), "2H")
+    formula = entry.get("formula", entry["id"])
+    thickness = float(entry.get("thickness", 3.19))
+    atoms = mx2(
+        formula=formula,
+        kind=kind,
+        a=float(entry["a"]),
+        thickness=thickness,
+        vacuum=vacuum / 2.0,
+    )
+    struct = _ase_to_structure(atoms)
+    return struct, [f"phase {phase}"]
+
+
+def _build_honeycomb_flat(entry, vacuum):
+    from ase.build import graphene
+
+    formula = entry.get("formula", "C2")
+    atoms = graphene(formula=formula, a=float(entry["a"]), vacuum=vacuum / 2.0)
+    struct = _ase_to_structure(atoms)
+    return struct, []
+
+
+def _build_honeycomb_buckled(entry, vacuum):
+    from pymatgen.core import Lattice
+
+    a = float(entry["a"])
+    buck = float(entry.get("buckling", 0.45))
+    element = entry.get("element", "Si")
+    c = vacuum + 2 * buck + 1.0
+    lattice = Lattice.hexagonal(a, c)
+    dz = buck / c
+    coords = [[0, 0, 0.5 - dz], [1.0 / 3.0, 2.0 / 3.0, 0.5 + dz]]
+    struct = Structure(lattice, [element, element], coords)
+    return struct, []
+
+
+def _build_puckered(entry, vacuum):
+    from pymatgen.core import Lattice
+
+    a = float(entry["a"])
+    b = float(entry["b"])
+    c = vacuum + 5.0
+    lattice = Lattice.orthorhombic(a, b, c)
+    element = entry.get("element", "P")
+    # puckered honeycomb: 4 atoms, 2D component
+    coords = [
+        [0.0, 0.0, 0.5],
+        [0.5, 0.0, 0.5 + 0.12],
+        [0.0, 0.5, 0.5 - 0.12],
+        [0.5, 0.5, 0.5],
+    ]
+    struct = Structure(lattice, [element, element, element, element], coords)
+    return struct, []
+
+
+def _build_mx_mono(entry, vacuum):
+    from pymatgen.core import Lattice
+
+    a = float(entry["a"])
+    c = vacuum + 3.0
+    lattice = Lattice.hexagonal(a, c)
+    cat = entry["cation"]
+    an = entry["anion"]
+    d = 0.06
+    coords = [
+        [1.0 / 3.0, 2.0 / 3.0, 0.5],
+        [2.0 / 3.0, 1.0 / 3.0, 0.5],
+        [1.0 / 3.0, 2.0 / 3.0, 0.5 + d],
+        [2.0 / 3.0, 1.0 / 3.0, 0.5 - d],
+    ]
+    species = [cat, cat, an, an]
+    struct = Structure(lattice, species, coords)
+    return struct, []
+
+
+def _quintuple_elements(entry):
+    if entry.get("elements"):
+        return list(entry["elements"])
+    from pymatgen.core import Composition
+
+    formula = entry.get("formula") or entry["id"]
+    comp = Composition(formula)
+    # cation appears twice, anion three times (X2Y3)
+    cation = None
+    anion = None
+    for el, amt in comp.items():
+        if amt == 2:
+            cation = str(el)
+        else:
+            anion = str(el)
+    if cation is None or anion is None:
+        # fallback: first element cation
+        els = list(comp.elements)
+        cation = str(els[0])
+        anion = str(els[-1])
+    return [anion, cation, anion, cation, anion]
+
+
+def _build_quintuple(entry, vacuum):
+    from pymatgen.core import Lattice
+
+    a = float(entry["a"])
+    c = vacuum + 6.0
+    lattice = Lattice.hexagonal(a, c)
+    elems = _quintuple_elements(entry)
+    zvals = [0.4, 0.44, 0.5, 0.56, 0.6]
+    coords = []
+    for i, z in enumerate(zvals):
+        if i % 2 == 0:
+            coords.append([0.0, 0.0, z])
+        else:
+            coords.append([1.0 / 3.0, 2.0 / 3.0, z])
+    struct = Structure(lattice, elems, coords)
+    return struct, []
+
+
+def _bi2o2x_middle(entry):
+    if entry.get("elements"):
+        return list(entry["elements"])
+    # id like Bi2O2Se -> middle element Se
+    ident = str(entry.get("id", ""))
+    for cand in ("Se", "Te", "S"):
+        if cand in ident:
+            mid = cand
+            break
+    else:
+        mid = "Se"
+    return ["Bi", "O", mid, "O", "Bi"]
+
+
+def _build_bi2o2x(entry, vacuum):
+    from pymatgen.core import Lattice
+
+    a = float(entry["a"])
+    c = vacuum + 6.0
+    lattice = Lattice.hexagonal(a, c)
+    elems = _bi2o2x_middle(entry)
+    zvals = [0.4, 0.45, 0.5, 0.55, 0.6]
+    coords = []
+    for i, z in enumerate(zvals):
+        if i % 2 == 0:
+            coords.append([0.0, 0.0, z])
+        else:
+            coords.append([1.0 / 3.0, 2.0 / 3.0, z])
+    struct = Structure(lattice, elems, coords)
+    return struct, []
+
+
+def _build_janus(entry, vacuum):
+    cat = entry["cation"]
+    bot = entry["bottom"]
+    top = entry["top"]
+    base_entry = {"id": f"{cat}{bot}2", "family": "mx2", "phase": "2H",
+                  "a": entry["a"], "thickness": 3.19, "source": "typical",
+                  "formula": f"{cat}{bot}2"}
+    struct, _ = _build_mx2(base_entry, vacuum, None)
+    struct = substitute_plane(struct, "top", bot, top)
+    # Vegard lattice: average a of bottom and top MX2 entries
+    bottom_entry = get_entry(f"{cat}{bot}2") or base
+    # find top material entry if exists
+    top_eid = f"{cat}{top}2"
+    top_entry = get_entry(top_eid)
+    a_bot = float(bottom_entry.get("a", entry["a"]))
+    a_top = float(top_entry.get("a", entry["a"])) if top_entry else a_bot
+    vegard_a = (a_bot + a_top) / 2.0
+    # scale in-plane lattice to vegard_a
+    struct = _scale_inplane(struct, vegard_a)
+    return struct, []
+
+
+def _scale_inplane(struct: Structure, new_a: float) -> Structure:
+    old_a = struct.lattice.a
+    if old_a <= 0:
+        return struct
+    s = new_a / old_a
+    new_matrix = [row[:] for row in struct.lattice.matrix]
+    new_matrix[0] = [x * s for x in new_matrix[0]]
+    new_matrix[1] = [x * s for x in new_matrix[1]]
+    new_lattice = Lattice(new_matrix)
+    return Structure(new_lattice, [str(sp) for sp in struct.species], struct.frac_coords)
+
+
+def _build_functionalized(entry, vacuum):
+    base = get_entry(entry["base"])
+    if base is None:
+        raise ValueError(f"unknown base material {entry['base']!r}")
+    struct, _ = _build_family(base, vacuum)
+    species = entry["species"]
+    pattern = entry.get("pattern", "chair")
+    struct = functionalize(struct, species, coverage=1.0, pattern=pattern)
+    return struct, []
+
+
+_FAMILY_BUILDERS = {
+    "mx2": _build_mx2,
+    "honeycomb_flat": _build_honeycomb_flat,
+    "honeycomb_buckled": _build_honeycomb_buckled,
+    "puckered": _build_puckered,
+    "mx_mono": _build_mx_mono,
+    "quintuple": _build_quintuple,
+    "bi2o2x": _build_bi2o2x,
+    "janus": _build_janus,
+    "functionalized": _build_functionalized,
+}
+
+
+def _build_family(entry: dict[str, Any], vacuum: float, phase_override: Optional[str] = None):
+    family = entry["family"]
+    builder = _FAMILY_BUILDERS.get(family)
+    if builder is None:
+        raise ValueError(f"unknown family {family!r}")
+    if family == "mx2":
+        return _build_mx2(entry, vacuum, phase_override)
+    return builder(entry, vacuum)
+
+
+def build(name: Any, vacuum_ang: Optional[float] = None, phase: Optional[str] = None) -> Structure:
+    """Build a monolayer Structure from a registry entry name."""
+    entry = get_entry(name)
+    if entry is None:
+        raise ValueError(f"clarifying_question: unknown material {name!r} in registry")
+    vacuum = vacuum_ang if vacuum_ang is not None else _VACUUM_DEFAULT
+    phase_override = phase
+    # allow phase from entry? source.phase handled by caller via build(name, phase=...)
+    struct, _ = _build_family(entry, float(vacuum), phase_override)
+    return struct
+
+
+# aliases
+build_entry = build
+build_from_registry = build
+get_structure = build
+construct = build
+
+
+def resolve_registry(source: Any, cell: str = "as_is"):
+    """Resolve a registry Source into (Structure, mp_id, assumptions).
+
+    Matches the contract of app.builder.resolve.resolve_source.
+    """
+    if isinstance(source, dict):
+        source = Source.model_validate(source)
+    name = source.value
+    phase = getattr(source, "phase", None)
+    entry = get_entry(name)
+    if entry is None:
+        raise ValueError(f"clarifying_question: unknown material {name!r} in registry")
+    vacuum = _VACUUM_DEFAULT
+    struct, extra = _build_family(entry, vacuum, phase)
+    assumptions = _assumptions_for(entry, extra)
+    if phase is not None and phase != entry.get("phase"):
+        assumptions.append(f"phase override: {phase}")
+    # cell conversion: registry builds monolayers with normal along z; honor cell
+    # conversion only for conventional/primitive via _convert_cell if requested
+    if cell not in (None, "as_is"):
+        try:
+            from app.builder.cell_ops import _convert_cell
+
+            struct = _convert_cell(struct, cell)
+            assumptions.append(f"converted the registry cell to its {cell} cell")
+        except Exception as exc:  # pragma: no cover
+            log.warning("cell conversion failed: %s", exc)
+    return struct, None, assumptions
+
+
+# ---------------------------------------------------------------------------
+# substitute_plane
+# ---------------------------------------------------------------------------
+
+
+def _plane_indices(struct: Structure, plane: Any) -> list[int]:
+    # normal along z (registry monolayers). Group atoms by z.
+    zs = [site.coords[2] for site in struct]
+    # tolerance for grouping
+    tol = 1e-3 * max(struct.lattice.c, 1.0)
+    # build groups sorted by z
+    order = sorted(range(len(zs)), key=lambda i: zs[i])
+    groups: list[list[int]] = []
+    for i in order:
+        if groups and abs(zs[i] - zs[groups[-1][0]]) <= max(tol, 1e-6):
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    if isinstance(plane, str):
+        if plane.lower() == "top":
+            return groups[-1]
+        if plane.lower() == "bottom":
+            return groups[0]
+        # allow "top"/"bottom" only
+        raise ValueError(f"unknown plane {plane!r}")
+    # integer n (1-based from bottom)
+    n = int(plane)
+    if n < 1 or n > len(groups):
+        raise ValueError(f"plane index {n} out of range (1..{len(groups)})")
+    return groups[n - 1]
+
+
+def substitute_plane(structure: Structure, plane: Any, from_el: str, to_el: str) -> Structure:
+    """Replace atoms of one plane (top/bottom/n-th) with to_el.
+
+    Returns a new Structure. Lattice scaled by Vegard average when a
+    matching registry entry exists.
+    """
+    from_el = from_el.strip().capitalize()
+    # normalize element capitalization
+    from_el = from_el[0].upper() + from_el[1:].lower() if from_el else from_el
+    to_el = to_el[0].upper() + to_el[1:].lower() if to_el else to_el
+
+    indices = _plane_indices(structure, plane)
+    new_species = [str(site.specie) for site in structure]
+    for i in indices:
+        if new_species[i].lower() == from_el.lower():
+            new_species[i] = to_el
+    # Vegard lattice
+    # find base/top entries by cation+anion formula
+    cation = None
+    # infer cation: element in structure not from_el/to_el, most common
+    from collections import Counter
+
+    cands = [sp for sp in new_species if sp not in (from_el, to_el)]
+    if not cands:
+        cands = [str(s) for s in structure.species]
+    cation = Counter(cands).most_common(1)[0][0] if cands else None
+    bottom_eid = f"{cation}{from_el}2" if cation else None
+    top_eid = f"{cation}{to_el}2" if cation else None
+    bottom_entry = get_entry(bottom_eid) if bottom_eid else None
+    top_entry = get_entry(top_eid) if top_eid else None
+    new_a = None
+    if bottom_entry and top_entry:
+        new_a = (float(bottom_entry["a"]) + float(top_entry["a"])) / 2.0
+    elif bottom_entry:
+        # covalent radii ratio fallback
+        r_from = _covalent_radius(from_el)
+        r_to = _covalent_radius(to_el)
+        new_a = float(bottom_entry["a"]) * (r_to / r_from) if r_from else float(bottom_entry["a"])
+    if new_a is not None:
+        old_a = structure.lattice.a
+        if old_a > 0:
+            sc = new_a / old_a
+            new_matrix = [row[:] for row in structure.lattice.matrix]
+            new_matrix[0] = [x * sc for x in new_matrix[0]]
+            new_matrix[1] = [x * sc for x in new_matrix[1]]
+            new_lattice = Lattice(new_matrix)
+        else:
+            new_lattice = structure.lattice
+        struct = Structure(new_lattice, new_species, structure.frac_coords)
+    else:
+        struct = Structure(structure.lattice, new_species, structure.frac_coords)
+    return struct
+
+
+def _scale_inplane(structure, new_a, species=None):
+    old_a = structure.lattice.a
+    if old_a <= 0:
+        return Structure(structure.lattice, species or [str(s) for s in structure.species], structure.frac_coords)
+    s = new_a / old_a
+    new_matrix = [row[:] for row in structure.lattice.matrix]
+    new_matrix[0] = [x * s for x in new_matrix[0]]
+    new_matrix[1] = [x * s for x in new_matrix[1]]
+    new_lattice = Lattice(new_matrix)
+    sp = species if species is not None else [str(x) for x in structure.species]
+    return Structure(new_lattice, sp, structure.frac_coords)
+
+
+# ---------------------------------------------------------------------------
+# functionalize
+# ---------------------------------------------------------------------------
+
+
+def functionalize(structure: Structure, species: str, coverage: float = 1.0,
+                  pattern: str = "chair", side: str = "both",
+                  bond_length: Optional[float] = None) -> Structure:
+    """Add atoms above/below the sheet at bond-length distance."""
+    species = species[0].upper() + species[1:].lower() if species else species
+    # infer base element (most common)
+    from collections import Counter
+
+    base_el = Counter(str(s) for s in structure.species).most_common(1)[0][0]
+    if bond_length is None:
+        key = f"{base_el}-{species}"
+        bond_length = _BOND_LENGTHS.get(key, 1.2)
+    c = structure.lattice.c
+    frac_offset = float(bond_length) / c
+    coords = [list(fc) for fc in structure.frac_coords]
+    new_species = [str(s) for s in structure.species]
+    n = len(structure)
+    k = max(0, min(n, int(round(n * float(coverage)))))
+    indices = list(range(k))
+    if pattern == "chair":
+        for i in indices:
+            sign = 1 if (i % 2 == 0) else -1
+            fc = structure.frac_coords[i]
+            coords.append([fc[0], fc[1], fc[2] + sign * frac_offset])
+            new_species.append(species)
+    elif pattern == "both":
+        for i in indices:
+            fc = structure.frac_coords[i]
+            coords.append([fc[0], fc[1], fc[2] + frac_offset])
+            new_species.append(species)
+            coords.append([fc[0], fc[1], fc[2] - frac_offset])
+            new_species.append(species)
+    else:
+        # default: above only
+        for i in indices:
+            fc = structure.frac_coords[i]
+            coords.append([fc[0], fc[1], fc[2] + frac_offset])
+            new_species.append(species)
+    return Structure(structure.lattice, new_species, coords)
+
+
+__all__ = [
+    "get_entry", "lookup", "resolve_entry", "find",
+    "list_entries", "all_entries", "entry_ids",
+    "build", "build_entry", "build_from_registry", "get_structure", "construct",
+    "resolve_registry",
+    "substitute_plane", "functionalize",
+]

@@ -10,7 +10,7 @@ from typing import Any, Optional, Union
 from pymatgen.core import Composition, Element, Structure
 from pymatgen.core.periodic_table import Species
 
-from app import geom, mp_client, prototypes
+from app import geom, mp_client, prototypes, registry
 from app.builder.cell_ops import _coerce_cell, _convert_cell
 from app.intent import Source
 
@@ -716,6 +716,12 @@ def resolve_source(
         structure = _convert_cell(structure, cell)
         if cell != "as_is":
             assumptions.append(f"converted the prototype to its {cell} cell")
+        return structure, mp_id, assumptions
+
+    if source.kind == "registry":
+        structure, mp_id, assumptions = registry.resolve_registry(source, cell)
+        # registry builds monolayers with normal along z; cell conversion already
+        # attempted inside resolve_registry. Record provenance.
         return structure, mp_id, assumptions
 
     if source.kind == "molecule":

@@ -53,7 +53,7 @@ from typing import Any, Optional
 import httpx
 from pydantic import ValidationError
 
-from app.intent import ELEMENTS, Intent
+from app.intent import ELEMENTS, Intent, IntentV2
 
 log = logging.getLogger(__name__)
 
@@ -104,9 +104,15 @@ def _load_prompt(filename: str) -> str:
     return _prompt_cache[filename]
 
 
-def _interpret_system_prompt() -> str:
+def _interpret_system_prompt(v2: bool = False) -> str:
+    """Interpret prompt + the JSON schema of the requested intent version.
+
+    ``v2=True`` appends the :class:`app.intent.IntentV2` schema (components /
+    stacks / placements, SPEC_STRUCTURES_V2.md §4) instead of the v1
+    :class:`app.intent.Intent` schema. Default behavior is unchanged.
+    """
     prompt = _load_prompt("interpret.md")
-    schema = json.dumps(Intent.model_json_schema(), indent=2)
+    schema = json.dumps((IntentV2 if v2 else Intent).model_json_schema(), indent=2)
     return f"{prompt}\n\nThe Intent JSON Schema (output must validate against it):\n{schema}"
 
 
@@ -474,12 +480,17 @@ changes ["rerolled defect placement"] (the client mints a new seed).
 """
 
 
-def _refine_system_prompt() -> str:
-    return f"{_interpret_system_prompt()}\n{_REFINE_MODE_ADDENDUM}"
+def _refine_system_prompt(v2: bool = False) -> str:
+    return f"{_interpret_system_prompt(v2=v2)}\n{_REFINE_MODE_ADDENDUM}"
 
 
-def _parse_refine_output(raw: str) -> tuple[Intent, list[str]]:
+def _parse_refine_output(
+    raw: str, v2: bool = False
+) -> tuple[Intent | IntentV2, list[str]]:
     """Validate the refinement envelope ``{"intent": ..., "changes": [...]}``.
+
+    ``v2=True`` validates ``intent`` against :class:`app.intent.IntentV2`
+    instead of :class:`app.intent.Intent`.
 
     Raises :class:`LLMError` (user-safe message, fed back to the model on retry)
     when the output is not that shape.
@@ -490,7 +501,7 @@ def _parse_refine_output(raw: str) -> tuple[Intent, list[str]]:
             'refinement output must be an object {"intent": {...}, "changes": [...]}; '
             f"got: {str(parsed)[:200]!r}"
         )
-    intent = Intent.model_validate(parsed["intent"])
+    intent = (IntentV2 if v2 else Intent).model_validate(parsed["intent"])
     changes = parsed.get("changes", [])
     if not isinstance(changes, list) or not all(
         isinstance(change, str) and change.strip() for change in changes
@@ -499,8 +510,12 @@ def _parse_refine_output(raw: str) -> tuple[Intent, list[str]]:
     return intent, [change.strip() for change in changes]
 
 
-def refine(text: str, previous_intent: Intent) -> tuple[Intent, list[str]]:
+def refine(text: str, previous_intent: Intent | IntentV2) -> tuple[Intent | IntentV2, list[str]]:
     """Apply a refinement request to the session's previous Intent (Task 5).
+
+    ``previous_intent`` may be a v1 :class:`Intent` or a v2
+    :class:`IntentV2` (SPEC_STRUCTURES_V2.md §4); the same version is used for
+    the system-prompt schema, the output parse and the return value.
 
     Returns ``(updated Intent, changes)`` where ``changes`` is a list of short
     human-readable strings, one per modification. The Intent may carry a
@@ -509,7 +524,8 @@ def refine(text: str, previous_intent: Intent) -> tuple[Intent, list[str]]:
 
     Never consults :func:`_fast_path`: a session is active, so the previous intent
     is the context the fast path cannot see. Under ``DEV_MOCK=1`` the deterministic
-    :func:`_mock_refine` implements the replacement / add / remove / reroll rules.
+    :func:`_mock_refine` (v1) / :func:`_mock_refine_v2` (v2) implements the
+    replacement / add / remove / reroll rules.
 
     Failure modes: same transport and retry semantics as :func:`interpret` — an
     envelope that fails Intent validation is fed back to the model (max 3 attempts
@@ -518,14 +534,17 @@ def refine(text: str, previous_intent: Intent) -> tuple[Intent, list[str]]:
     text = text.strip()
     if not text:
         raise LLMError("refine requires non-empty text")
+    v2 = isinstance(previous_intent, IntentV2)
     if DEV_MOCK:
+        if v2:
+            return _mock_refine_v2(text, previous_intent)
         return _mock_refine(text, previous_intent)
 
     previous_json = json.dumps(
         previous_intent.model_dump(mode="json", exclude_none=True), indent=2
     )
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": _refine_system_prompt()},
+        {"role": "system", "content": _refine_system_prompt(v2=v2)},
         {
             "role": "user",
             "content": (
@@ -547,7 +566,7 @@ def refine(text: str, previous_intent: Intent) -> tuple[Intent, list[str]]:
         )
         messages.append({"role": "assistant", "content": raw})
         try:
-            return _parse_refine_output(raw)
+            return _parse_refine_output(raw, v2=v2)
         except (LLMError, ValidationError) as exc:
             problems.append(str(exc))
             log.warning("refine attempt %d failed validation: %s", attempt, exc)
@@ -610,7 +629,23 @@ def _scaling_from(text: str, default: list[int]) -> list[int]:
 #: Keyword-matched canned intents. Every entry must survive ``Intent`` validation
 #: and be buildable with the DEV_MOCK fixtures (TiO2 polymorphs, prototypes).
 #: Entries marked ``"fast": True`` are also served in live mode by _fast_path.
+#: SPECIFIC entries must precede GENERIC ones ("rocksalt potassium" before
+#: "rocksalt", "diamond" before "carbon"): _mock_interpret returns the first
+#: entry whose keywords all match, so a prompt hitting both must hit the
+#: specific one.
 _CANNED_INTENTS: list[dict[str, Any]] = [
+    {
+        # interpret.md Example 2: "Build mp-149 in its conventional cell."
+        "all": ["mp-149"],
+        "intent": lambda t: {
+            "source": {"kind": "mp_id", "value": "mp-149", "selection": "exact_id"},
+            "cell": "conventional",
+            "operations": [],
+            "output": {},
+            "assumptions": ["mp-149 is silicon; conventional cubic cell requested"],
+            "confidence": 0.99,
+        },
+    },
     {
         "all": ["anatase", "supercell", "vacanc"],
         "fast": True,
@@ -632,6 +667,8 @@ _CANNED_INTENTS: list[dict[str, Any]] = [
         },
     },
     {
+        # interpret.md Example 3: "A rutile TiO2 (110) surface, 12 angstrom
+        # thick slab, 20 angstrom vacuum."
         "all": ["rutile", "slab"],
         "intent": lambda t: {
             "source": {
@@ -642,11 +679,34 @@ _CANNED_INTENTS: list[dict[str, Any]] = [
             },
             "cell": "conventional",
             "operations": [
-                {"op": "slab", "miller": [1, 0, 1], "min_thickness_ang": 12.0, "vacuum_ang": 15.0},
+                {"op": "slab", "miller": [1, 1, 0], "min_thickness_ang": 12.0, "vacuum_ang": 20.0},
             ],
             "output": {},
             "assumptions": ["Interpreted 'rutile TiO2' as the P4_2/mnm polymorph"],
             "confidence": 0.9,
+        },
+    },
+    {
+        # interpret.md Example 4: "Replace one Ti atom with Nb in a 2x2x2
+        # supercell of anatase TiO2."
+        "all": ["replace", "ti", "nb"],
+        "intent": lambda t: {
+            "source": {
+                "kind": "formula",
+                "value": "TiO2",
+                "polymorph_hint": "anatase",
+                "selection": "lowest_ehull_matching_hint",
+            },
+            "cell": "as_is",
+            "operations": [
+                {"op": "supercell", "scaling": [2, 2, 2]},
+                {"op": "substitute", "from_el": "Ti", "to_el": "Nb", "count": 1},
+            ],
+            "output": {},
+            "assumptions": [
+                "Supercell built before substitution, so one Ti in the supercell is replaced"
+            ],
+            "confidence": 0.95,
         },
     },
     {
@@ -659,6 +719,28 @@ _CANNED_INTENTS: list[dict[str, Any]] = [
             "output": {},
             "assumptions": ["Interpreted 'water' as an isolated H2O molecule"],
             "confidence": 0.95,
+        },
+    },
+    {
+        # interpret.md Example 5: "Dope rocksalt NaCl with 5 percent
+        # potassium." — specific, so it must precede the generic rocksalt entry.
+        "all": ["rocksalt", "potassium"],
+        "intent": lambda t: {
+            "source": {
+                "kind": "prototype",
+                "value": "rocksalt",
+                "elements_for_prototype": {"A": "Na", "B": "Cl"},
+            },
+            "cell": "conventional",
+            "operations": [
+                {"op": "substitute", "from_el": "Na", "to_el": "K", "fraction": 0.05},
+            ],
+            "output": {},
+            "assumptions": [
+                "Rocksalt prototype used (no Materials Project lookup implied)",
+                "Potassium substitutes on the Na sublattice",
+            ],
+            "confidence": 0.92,
         },
     },
     {
@@ -677,6 +759,63 @@ _CANNED_INTENTS: list[dict[str, Any]] = [
         },
     },
     {
+        # interpret.md Example 6: "A Li interstitial in Si, and only allow the
+        # top half of the atoms to move."
+        "all": ["interstitial", "si"],
+        "intent": lambda t: {
+            "source": {"kind": "formula", "value": "Si", "selection": "ground_state"},
+            "cell": "conventional",
+            "operations": [
+                {"op": "supercell", "scaling": [2, 2, 2]},
+                {"op": "interstitial", "element": "Li", "count": 1},
+            ],
+            "output": {"selective_dynamics": "fix_bottom_fraction", "fix_fraction": 0.5},
+            "assumptions": [
+                "2x2x2 supercell assumed so a single interstitial is dilute",
+                "Bottom half of atoms fixed; only the top half may move",
+            ],
+            "confidence": 0.85,
+        },
+    },
+    {
+        # interpret.md Example 7: "Apply 2 percent biaxial strain to GaAs,
+        # then rattle the atoms a bit."
+        "all": ["gaas", "strain"],
+        "intent": lambda t: {
+            "source": {"kind": "formula", "value": "GaAs", "selection": "ground_state"},
+            "cell": "conventional",
+            "operations": [
+                {"op": "strain", "percent": [2, 2, 0]},
+                {"op": "perturb", "max_disp_ang": 0.05},
+            ],
+            "output": {},
+            "assumptions": [
+                "Biaxial strain in the a-b plane, zero along c",
+                "'Rattle a bit' interpreted as 0.05 A maximum displacement",
+            ],
+            "confidence": 0.83,
+        },
+    },
+    {
+        # interpret.md Example 9: "A diamond-structure carbon cell with a
+        # lattice constant of 0.3567 nm." — specific, so it must precede the
+        # generic (clarifying) carbon entry.
+        "all": ["diamond"],
+        "intent": lambda t: {
+            "source": {
+                "kind": "prototype",
+                "value": "diamond",
+                "elements_for_prototype": {"A": "C"},
+                "lattice_constant_ang": 3.567,
+            },
+            "cell": "conventional",
+            "operations": [],
+            "output": {},
+            "assumptions": ["Converted 0.3567 nm to 3.567 A"],
+            "confidence": 0.95,
+        },
+    },
+    {
         "all": ["carbon"],
         "fast": True,
         "intent": lambda t: {
@@ -691,14 +830,76 @@ _CANNED_INTENTS: list[dict[str, Any]] = [
             "confidence": 0.3,
         },
     },
+    {
+        # interpret.md Example 10: "Monolayer MoS2 with 20 angstroms of vacuum."
+        "all": ["monolayer", "mos2"],
+        "intent": lambda t: {
+            "source": {
+                "kind": "formula",
+                "value": "MoS2",
+                "polymorph_hint": "2H-MoS2 monolayer",
+                "selection": "lowest_ehull_matching_hint",
+            },
+            "cell": "primitive",
+            "operations": [],
+            "output": {},
+            "assumptions": ["Monolayer 2H-MoS2; 20 A vacuum enforced along c by the builder"],
+            "confidence": 0.88,
+        },
+    },
+    {
+        # interpret.md Example 11 (typo tolerance): "titanium dioxside
+        # anatase, primitive cell plz".
+        "all": ["titanium", "anatase", "primitive"],
+        "intent": lambda t: {
+            "source": {
+                "kind": "formula",
+                "value": "TiO2",
+                "polymorph_hint": "anatase",
+                "selection": "lowest_ehull_matching_hint",
+            },
+            "cell": "primitive",
+            "operations": [],
+            "output": {},
+            "assumptions": ["Corrected the typo 'dioxside' to 'dioxide' (TiO2)"],
+            "confidence": 0.9,
+        },
+    },
+    {
+        # interpret.md Example 15 (out of scope): "Simulate an amorphous
+        # silicon chunk." — amorphous structures are out of scope (AGENTS.md §5).
+        "all": ["amorphous", "silicon"],
+        "intent": lambda t: {
+            "source": {"kind": "formula", "value": "Si", "selection": "ground_state"},
+            "cell": "as_is",
+            "operations": [],
+            "output": {},
+            "assumptions": [],
+            "clarifying_question": (
+                "I can only build crystalline structures. Would you like "
+                "crystalline silicon, e.g. diamond-structure Si, instead?"
+            ),
+            "confidence": 0.3,
+        },
+    },
 ]
 
 #: Example prompts listed in the DEV_MOCK error so users know what works locally.
+#: Mirrors the worked examples in prompts/interpret.md.
 _MOCK_EXAMPLES = (
     "3x3x1 supercell of anatase TiO2 with one oxygen vacancy | "
-    "a 12 angstrom thick (1 0 1) slab of rutile TiO2 with 15 angstrom vacuum | "
+    "build mp-149 in its conventional cell | "
+    "a rutile TiO2 (110) surface, 12 angstrom thick slab, 20 angstrom vacuum | "
+    "replace one Ti atom with Nb in a 2x2x2 supercell of anatase TiO2 | "
+    "dope rocksalt NaCl with 5 percent potassium | "
+    "a Li interstitial in Si, and only allow the top half of the atoms to move | "
+    "apply 2 percent biaxial strain to GaAs, then rattle the atoms a bit | "
+    "a diamond-structure carbon cell with a lattice constant of 0.3567 nm | "
+    "monolayer MoS2 with 20 angstroms of vacuum | "
+    "titanium dioxside anatase, primitive cell plz | "
     "an isolated water molecule in a box | "
-    "a rocksalt crystal | carbon"
+    "a rocksalt crystal | give me carbon | "
+    "simulate an amorphous silicon chunk"
 )
 
 
@@ -1277,6 +1478,175 @@ def _mock_refine(text: str, previous_intent: Intent) -> tuple[Intent, list[str]]
     except ValidationError as exc:
         log.warning("mock refine produced an invalid intent: %s", exc)
         return _refine_clarifying(previous_intent, _INAPPLICABLE_QUESTION, 0.4), []
+
+
+# --------------------------------------------------------------------------------------
+# DEV_MOCK: deterministic v2 refinement (SPEC_STRUCTURES_V2.md §4) — no network
+# --------------------------------------------------------------------------------------
+
+#: First floating-point number in a gap request ("increase the gap ... to 3.5 A").
+_REFINE_V2_FLOAT_RE = re.compile(r"(\d+(?:\.\d+)?)")
+#: "replace <component-id> with <material>", case-insensitive so "Replace g
+#: with graphene" matches while the captured material keeps its original case.
+_REFINE_V2_REPLACE_RE = re.compile(r"replace\s+(\w+)\s+with\s+(\S+)", re.IGNORECASE)
+
+
+def _refine_clarifying_v2(
+    previous_intent: IntentV2, question: str, confidence: float
+) -> IntentV2:
+    """The previous IntentV2, kept intact, with a clarifying question attached.
+
+    Same contract as :func:`_refine_clarifying` for v2: the client keeps the
+    session alive and answers the question instead of building.
+    """
+    data = previous_intent.model_dump(mode="json")
+    data["clarifying_question"] = question
+    data["confidence"] = confidence
+    return IntentV2.model_validate(data)
+
+
+def _mock_refine_v2(text: str, previous_intent: IntentV2) -> tuple[IntentV2, list[str]]:
+    """DEV_MOCK refinement of an :class:`IntentV2` — deterministic, offline.
+
+    v2 requests address components by id, so the deterministic rules differ
+    from the v1 ones (:func:`_mock_refine`):
+
+    * a different material / new chat phrase, or a request that names a
+      material which is not one of the current components (and is not a
+      component replacement or addition) -> clarifying "start a new chat"
+      (previous intent kept, confidence 0.3);
+    * gap editing: "increase the gap between g and m to 3.5 A" sets
+      ``stack.interfaces[].gap_A`` — the interface whose two component ids both
+      appear in the text, or the only interface when the stack has exactly one;
+    * component replacement: "replace g with graphene" sets that component's
+      ``source.value`` (punctuation stripped);
+    * nothing applicable -> clarifying "could you rephrase?" (previous intent
+      kept, confidence 0.4);
+    * any applied change -> confidence 0.9, clarifying_question null.
+
+    Works on a deep copy (``model_dump``) of the previous intent; the input is
+    never mutated and the final dict is re-validated as an :class:`IntentV2`.
+    """
+    lowered = text.lower()
+
+    if any(phrase in lowered for phrase in _DIFFERENT_MATERIAL_PHRASES):
+        log.info("mock refine v2: request targets a different material")
+        return (
+            _refine_clarifying_v2(previous_intent, _DIFFERENT_MATERIAL_QUESTION, 0.3),
+            [],
+        )
+
+    # --- new material named (not a replacement / addition) -> new chat ----------
+    # Only when the request is neither a component replacement ("replace ...")
+    # nor an addition ("add ..."): those legitimately name other materials.
+    if "replace" not in lowered and "add" not in lowered:
+        component_values = {
+            str(component.source.value).strip().lower()
+            for component in previous_intent.components
+        }
+        component_symbols = {
+            symbol
+            for component in previous_intent.components
+            for symbol, _count in _FORMULA_TOKEN_RE.findall(
+                re.sub(r"\s+", "", str(component.source.value).strip())
+            )
+            if symbol in ELEMENTS
+        }
+        for name, formula in _MATERIAL_NAME_TO_FORMULA.items():
+            if (
+                re.search(r"\b" + re.escape(name) + r"\b", lowered) is not None
+                and name not in component_values
+                and formula.lower() not in component_values
+            ):
+                log.info("mock refine v2: request names a new material (%s)", name)
+                return (
+                    _refine_clarifying_v2(
+                        previous_intent, _DIFFERENT_MATERIAL_QUESTION, 0.3
+                    ),
+                    [],
+                )
+        for word in _formula_words_in(text):
+            word_symbols = {
+                symbol
+                for symbol, _count in _FORMULA_TOKEN_RE.findall(word)
+                if symbol in ELEMENTS
+            }
+            if (
+                len(word_symbols) >= 2
+                and not word_symbols <= component_symbols
+                and word.lower() not in component_values
+            ):
+                log.info("mock refine v2: request names a new material (%s)", word)
+                return (
+                    _refine_clarifying_v2(
+                        previous_intent, _DIFFERENT_MATERIAL_QUESTION, 0.3
+                    ),
+                    [],
+                )
+
+    data = previous_intent.model_dump(mode="json")
+    changes: list[str] = []
+
+    # --- gap editing: set the interface separation ------------------------------
+    if "gap" in lowered and data.get("stack") is not None:
+        # Prefer a number explicitly introduced by "to" (avoids grabbing digits
+        # that belong to component names such as "MoS2"); otherwise take the
+        # first standalone float after "gap".
+        gap_at = lowered.find("gap")
+        value_match = re.search(r"\bto\s+(\d+(?:\.\d+)?)", lowered[gap_at:])
+        if value_match is None:
+            value_match = re.search(
+                r"(?<![A-Za-z])(\d+(?:\.\d+)?)(?![A-Za-z])", lowered[gap_at:]
+            )
+        if value_match is None:
+            value_match = re.search(
+                r"(?<![A-Za-z])(\d+(?:\.\d+)?)(?![A-Za-z])", lowered
+            )
+        if value_match is not None:
+            value = float(value_match.group(1))
+            interfaces = data["stack"].get("interfaces") or []
+            target = None
+            for interface in interfaces:
+                if all(cid in lowered for cid in interface["between"]):
+                    target = interface
+                    break
+            if target is None and len(interfaces) == 1:
+                target = interfaces[0]
+            if target is not None:
+                target["gap_A"] = value
+                if (
+                    len(interfaces) == 1
+                    and not all(cid in lowered for cid in target["between"])
+                ):
+                    changes.append(f"interface gap set to {value:g} A")
+                else:
+                    a, b = target["between"]
+                    changes.append(f"gap between {a} and {b} set to {value:g} A")
+
+    # --- component replacement: set one component's source ----------------------
+    replace_match = _REFINE_V2_REPLACE_RE.search(text)
+    if replace_match is not None:
+        cid = replace_match.group(1)
+        material = replace_match.group(2).strip(".,;:!?()[]\"'")
+        for component in data["components"]:
+            if component["id"].lower() == cid.lower():
+                component["source"]["value"] = material
+                changes.append(f"component {cid} replaced with {material}")
+                break
+
+    if not changes:
+        return (
+            _refine_clarifying_v2(previous_intent, _UNPARSEABLE_QUESTION, 0.4),
+            [],
+        )
+
+    data["confidence"] = 0.9
+    data["clarifying_question"] = None
+    try:
+        return IntentV2.model_validate(data), changes
+    except ValidationError as exc:
+        log.warning("mock refine v2 produced an invalid intent: %s", exc)
+        return _refine_clarifying_v2(previous_intent, _INAPPLICABLE_QUESTION, 0.4), []
 
 
 # --------------------------------------------------------------------------------------

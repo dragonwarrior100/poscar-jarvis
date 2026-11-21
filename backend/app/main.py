@@ -28,6 +28,7 @@ from app import builder, llm, mp_client, storage, validate
 from app.intent import (
     BoxMoleculeOp,
     Intent,
+    IntentV2,
     InterstitialOp,
     PerturbOp,
     SlabOp,
@@ -93,7 +94,7 @@ class InterpretRequest(ApiModel):
 
 
 class BuildRequest(ApiModel):
-    intent: Intent = Field(description="A previously validated Intent (POST /api/interpret).")
+    intent: Intent | IntentV2 = Field(description="A previously validated Intent (POST /api/interpret).")
     seed: int | None = Field(
         default=None,
         ge=0,
@@ -120,7 +121,7 @@ class RefineRequest(ApiModel):
         description="The refinement request, e.g. 'make it 4x4x1' or 'add a sulfur vacancy'.",
         examples=["make it 4x4x1"],
     )
-    previous_intent: Intent = Field(
+    previous_intent: Intent | IntentV2 = Field(
         description="The Intent the current chat session is refining (unchanged source)."
     )
     seed: int | None = Field(
@@ -165,7 +166,7 @@ class InterpretResponse(ApiModel):
 class RefineResponse(ApiModel):
     """The refined intent plus a short list of what changed (Task 5)."""
 
-    intent: Intent = Field(description="The updated intent; the source is never switched to a different material.")
+    intent: Intent | IntentV2 = Field(description="The updated intent; the source is never switched to a different material.")
     assumptions: list[Note] = Field(description="Mirrors intent.assumptions.")
     clarifying_question: Question | None = Field(
         description=(
@@ -535,7 +536,7 @@ def refine(body: RefineRequest) -> RefineResponse:
 
 
 def _streamed_build(
-    get_intent: Callable[[], Intent], seed: int | None
+    get_intent: Callable[[], Intent | IntentV2], seed: int | None
 ) -> StreamingResponse:
     """Shared SSE pipeline for /api/generate/stream and /api/refine/stream.
 
@@ -634,7 +635,7 @@ def refine_stream(body: RefineRequest) -> StreamingResponse:
     build exactly as in /api/build.
     """
 
-    def get_intent() -> Intent:
+    def get_intent() -> Intent | IntentV2:
         intent, _changes = llm.refine(body.text, body.previous_intent)
         return intent
 

@@ -13,6 +13,7 @@ from app import geom, mp_client, prototypes, validate
 from app.intent import (
     BoxMoleculeOp,
     Intent,
+    IntentV2,
     InterstitialOp,
     Operation,
     PerturbOp,
@@ -195,6 +196,16 @@ def build(
     * An intent carrying a ``clarifying_question`` is rejected: the question
       must be answered before anything is built (AGENTS.md §4).
     """
+    if isinstance(intent, IntentV2):
+        raise ValueError(
+            "not implemented yet: v2 component pipeline is not available"
+        )
+    if isinstance(intent, dict) and (
+        intent.get("schema_version") == 2 or "components" in intent
+    ):
+        raise ValueError(
+            "not implemented yet: v2 component pipeline is not available"
+        )
     intent = _coerce_intent(intent)
     if intent.clarifying_question is not None:
         raise ValueError(
@@ -250,12 +261,14 @@ def build(
         except Exception:  # pragma: no cover - defensive: never fail a build
             layer_request = None
             log.warning("layer-request parsing failed; skipping layer checks")
+    elif intent.source.kind == "registry":
+        layer_request = (1, intent.source.value)
     else:
         layer_request = None
     is_molecule = intent.source.kind == "molecule"
     if is_molecule:
         periodic_flags: Optional[list[bool]] = None
-    elif has_slab_op or layer_request is not None:
+    elif has_slab_op or layer_request is not None or intent.source.kind == "registry":
         periodic_flags = [True, True, False]
     else:
         periodic_flags = [True, True, True]
