@@ -146,7 +146,7 @@ def _build_honeycomb_buckled(entry, vacuum):
     element = entry.get("element", "Si")
     c = vacuum + 2 * buck + 1.0
     lattice = Lattice.hexagonal(a, c)
-    dz = buck / c
+    dz = buck / (2.0 * c)
     coords = [[0, 0, 0.5 - dz], [1.0 / 3.0, 2.0 / 3.0, 0.5 + dz]]
     struct = Structure(lattice, [element, element], coords)
     return struct, []
@@ -175,18 +175,22 @@ def _build_mx_mono(entry, vacuum):
     from pymatgen.core import Lattice
 
     a = float(entry["a"])
-    c = vacuum + 3.0
+    thickness = float(entry.get("thickness", 5.0))
+    c = vacuum + thickness
     lattice = Lattice.hexagonal(a, c)
-    cat = entry["cation"]
-    an = entry["anion"]
-    d = 0.06
+    cation = entry["cation"]
+    anion = entry["anion"]
+    center = c / 2.0
+    # M-M vertical half-separation (Angstrom); anion vertical offset (Angstrom)
+    m_half_sep = 1.2
+    anion_offset = 2.2
     coords = [
-        [1.0 / 3.0, 2.0 / 3.0, 0.5],
-        [2.0 / 3.0, 1.0 / 3.0, 0.5],
-        [1.0 / 3.0, 2.0 / 3.0, 0.5 + d],
-        [2.0 / 3.0, 1.0 / 3.0, 0.5 - d],
+        [1.0 / 3.0, 2.0 / 3.0, (center - m_half_sep) / c],
+        [1.0 / 3.0, 2.0 / 3.0, (center + m_half_sep) / c],
+        [2.0 / 3.0, 1.0 / 3.0, (center - anion_offset) / c],
+        [2.0 / 3.0, 1.0 / 3.0, (center + anion_offset) / c],
     ]
-    species = [cat, cat, an, an]
+    species = [cation, cation, anion, anion]
     struct = Structure(lattice, species, coords)
     return struct, []
 
@@ -349,6 +353,8 @@ build_entry = build
 build_from_registry = build
 get_structure = build
 construct = build
+build_monolayer = build
+monolayer = build
 
 
 def resolve_registry(source: Any, cell: str = "as_is"):
@@ -530,6 +536,7 @@ __all__ = [
     "get_entry", "lookup", "resolve_entry", "find",
     "list_entries", "all_entries", "entry_ids",
     "build", "build_entry", "build_from_registry", "get_structure", "construct",
+    "build_monolayer", "monolayer",
     "resolve_registry",
     "substitute_plane", "functionalize",
 ]

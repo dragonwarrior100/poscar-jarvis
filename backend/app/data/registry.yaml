@@ -261,4 +261,8 @@ entries:
   family: honeycomb_flat
   formula: BN
   a: 2.51
+  aliases:
+    - h-BN
+    - hBN
+    - boron nitride
   source: typical
