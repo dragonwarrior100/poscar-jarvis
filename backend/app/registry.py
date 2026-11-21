@@ -13,7 +13,9 @@ and the builder integration use different names):
 * ``build(name, ...)`` / ``build_entry`` / ``build_from_registry`` / ``get_structure``
       -> pymatgen Structure
 * ``resolve_registry(source, cell)`` -> (Structure, mp_id, assumptions) for builder
-* ``substitute_plane(structure, plane, from_el, to_el)`` -> Structure
+* ``substitute_plane(structure, plane, from_el, to_el)``
+      -> ``(Structure, notes)`` 2-tuple (the result also proxies attribute
+      access to the Structure for backward compatibility)
 * ``functionalize(structure, species, coverage=..., pattern=...)`` -> Structure
 """
 
@@ -276,9 +278,9 @@ def _build_janus(entry, vacuum):
                   "a": entry["a"], "thickness": 3.19, "source": "typical",
                   "formula": f"{cat}{bot}2"}
     struct, _ = _build_mx2(base_entry, vacuum, None)
-    struct = substitute_plane(struct, "top", bot, top)
+    struct, _ = substitute_plane(struct, "top", bot, top)
     # Vegard lattice: average a of bottom and top MX2 entries
-    bottom_entry = get_entry(f"{cat}{bot}2") or base
+    bottom_entry = get_entry(f"{cat}{bot}2") or base_entry
     # find top material entry if exists
     top_eid = f"{cat}{top}2"
     top_entry = get_entry(top_eid)
@@ -307,9 +309,13 @@ def _build_functionalized(entry, vacuum):
     if base is None:
         raise ValueError(f"unknown base material {entry['base']!r}")
     struct, _ = _build_family(base, vacuum)
+    if entry.get("a") is not None:
+        # functionalized-sheet lattice constant from the YAML (e.g. graphane)
+        struct = _scale_inplane(struct, float(entry["a"]))
     species = entry["species"]
     pattern = entry.get("pattern", "chair")
-    struct = functionalize(struct, species, coverage=1.0, pattern=pattern)
+    coverage = float(entry.get("coverage", 1.0))
+    struct = functionalize(struct, species, coverage=coverage, pattern=pattern)
     return struct, []
 
 
@@ -406,71 +412,134 @@ def _plane_indices(struct: Structure, plane: Any) -> list[int]:
         else:
             groups.append([i])
     if isinstance(plane, str):
-        if plane.lower() == "top":
+        name = plane.strip().lower()
+        if name == "top":
             return groups[-1]
-        if plane.lower() == "bottom":
+        if name == "bottom":
             return groups[0]
-        # allow "top"/"bottom" only
-        raise ValueError(f"unknown plane {plane!r}")
-    # integer n (1-based from bottom)
-    n = int(plane)
-    if n < 1 or n > len(groups):
-        raise ValueError(f"plane index {n} out of range (1..{len(groups)})")
-    return groups[n - 1]
+        raise ValueError(
+            f"unknown plane {plane!r} "
+            "(use 'top', 'bottom' or a 0-based plane index)"
+        )
+    # integer n (0-based from the bottom: 0 = lowest plane along the normal)
+    try:
+        n = int(plane)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"unknown plane {plane!r} "
+            "(use 'top', 'bottom' or a 0-based plane index)"
+        ) from None
+    if n < 0 or n >= len(groups):
+        raise ValueError(
+            f"plane index {n} out of range (0..{len(groups) - 1})"
+        )
+    return groups[n]
 
 
-def substitute_plane(structure: Structure, plane: Any, from_el: str, to_el: str) -> Structure:
-    """Replace atoms of one plane (top/bottom/n-th) with to_el.
+def _norm_element(el: str) -> str:
+    """Normalize an element symbol: first letter upper, rest lower."""
+    el = str(el).strip()
+    return el[:1].upper() + el[1:].lower() if el else el
 
-    Returns a new Structure. Lattice scaled by Vegard average when a
-    matching registry entry exists.
+
+class _PlaneResult(tuple):
+    """``(Structure, notes)`` pair returned by :func:`substitute_plane`.
+
+    Unpacking works (``out, notes = substitute_plane(...)``) and unknown
+    attribute access is delegated to the Structure, so legacy callers that
+    did ``s2 = substitute_plane(...)`` and then used ``s2.num_sites`` keep
+    working.
     """
-    from_el = from_el.strip().capitalize()
-    # normalize element capitalization
-    from_el = from_el[0].upper() + from_el[1:].lower() if from_el else from_el
-    to_el = to_el[0].upper() + to_el[1:].lower() if to_el else to_el
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self[0], name)
+
+    @property
+    def structure(self) -> Structure:
+        return self[0]
+
+    @property
+    def notes(self) -> list[str]:
+        return self[1]
+
+
+def substitute_plane(
+    structure: Structure, plane: Any, from_el: str, to_el: str
+) -> _PlaneResult:
+    """Replace the atoms of one plane with another element.
+
+    ``plane`` selects the plane: ``"top"`` / ``"bottom"`` (case-insensitive)
+    or a 0-based integer index into the z-grouped planes (0 = lowest plane
+    along the normal). ``from_el`` / ``to_el`` are element symbols with any
+    capitalization.
+
+    Returns ``_PlaneResult((Structure, notes))`` — a ``(Structure, notes)``
+    2-tuple that also proxies attribute access to the Structure. The notes
+    always flag the lattice as an estimated, unrelaxed average (W106). The
+    in-plane lattice is scaled to the Vegard average of the two parent
+    registry entries (``{cation}{from_el}2`` and ``{cation}{to_el}2``),
+    falling back to a covalent-radius ratio when only the bottom entry
+    exists, and left unchanged when neither exists. The input structure is
+    never modified.
+
+    Raises:
+        ValueError: unknown plane selector, out-of-range plane index, or
+            the selected plane contains no ``from_el`` atom (the message
+            names the missing element).
+    """
+    from_el = _norm_element(from_el)
+    to_el = _norm_element(to_el)
 
     indices = _plane_indices(structure, plane)
+    plane_species = [str(structure[i].specie) for i in indices]
+    if from_el not in plane_species:
+        raise ValueError(
+            f"plane {plane!r} does not contain {from_el}; "
+            f"it holds {sorted(set(plane_species))}"
+        )
     new_species = [str(site.specie) for site in structure]
     for i in indices:
-        if new_species[i].lower() == from_el.lower():
+        if new_species[i] == from_el:
             new_species[i] = to_el
-    # Vegard lattice
-    # find base/top entries by cation+anion formula
-    cation = None
-    # infer cation: element in structure not from_el/to_el, most common
+
+    # Vegard-average lattice from the registry: infer the cation as the
+    # most common element of the new species excluding from_el/to_el.
     from collections import Counter
 
     cands = [sp for sp in new_species if sp not in (from_el, to_el)]
-    if not cands:
-        cands = [str(s) for s in structure.species]
     cation = Counter(cands).most_common(1)[0][0] if cands else None
-    bottom_eid = f"{cation}{from_el}2" if cation else None
-    top_eid = f"{cation}{to_el}2" if cation else None
-    bottom_entry = get_entry(bottom_eid) if bottom_eid else None
-    top_entry = get_entry(top_eid) if top_eid else None
-    new_a = None
+    bottom_entry = get_entry(f"{cation}{from_el}2") if cation else None
+    top_entry = get_entry(f"{cation}{to_el}2") if cation else None
+
+    new_a: Optional[float] = None
     if bottom_entry and top_entry:
         new_a = (float(bottom_entry["a"]) + float(top_entry["a"])) / 2.0
+        notes = [
+            "Lattice is an estimated Vegard average of the "
+            f"{bottom_entry['id']} and {top_entry['id']} registry entries "
+            "(W106)."
+        ]
     elif bottom_entry:
-        # covalent radii ratio fallback
         r_from = _covalent_radius(from_el)
         r_to = _covalent_radius(to_el)
-        new_a = float(bottom_entry["a"]) * (r_to / r_from) if r_from else float(bottom_entry["a"])
+        base_a = float(bottom_entry["a"])
+        new_a = base_a * (r_to / r_from) if r_from > 0 else base_a
+        notes = [
+            "Lattice is an estimated covalent-radius scaling of the "
+            f"{bottom_entry['id']} registry lattice (W106)."
+        ]
+    else:
+        notes = [
+            "No registry lattice for the substituted species; the parent "
+            "lattice was kept (estimated, W106)."
+        ]
+
     if new_a is not None:
-        old_a = structure.lattice.a
-        if old_a > 0:
-            sc = new_a / old_a
-            new_matrix = [row[:] for row in structure.lattice.matrix]
-            new_matrix[0] = [x * sc for x in new_matrix[0]]
-            new_matrix[1] = [x * sc for x in new_matrix[1]]
-            new_lattice = Lattice(new_matrix)
-        else:
-            new_lattice = structure.lattice
-        struct = Structure(new_lattice, new_species, structure.frac_coords)
+        # scale the in-plane lattice rows (0, 1); keep fractional positions
+        struct = _scale_inplane(structure, new_a, species=new_species)
     else:
         struct = Structure(structure.lattice, new_species, structure.frac_coords)
-    return struct
+    return _PlaneResult((struct, notes))
 
 
 def _scale_inplane(structure, new_a, species=None):
@@ -494,8 +563,17 @@ def _scale_inplane(structure, new_a, species=None):
 def functionalize(structure: Structure, species: str, coverage: float = 1.0,
                   pattern: str = "chair", side: str = "both",
                   bond_length: Optional[float] = None) -> Structure:
-    """Add atoms above/below the sheet at bond-length distance."""
-    species = species[0].upper() + species[1:].lower() if species else species
+    """Add atoms above/below the sheet at bond-length distance.
+
+    ``coverage`` is the fraction of base atoms that receive a functional
+    group and must lie in ``(0, 1]``; anything else raises ValueError.
+    Bond lengths come from the ``bond_lengths`` table in registry.yaml
+    (keyed ``"{base_el}-{species}"``). The input structure is not modified.
+    """
+    coverage = float(coverage)
+    if not (0.0 < coverage <= 1.0):
+        raise ValueError(f"coverage must be in (0, 1], got {coverage}")
+    species = _norm_element(species)
     # infer base element (most common)
     from collections import Counter
 

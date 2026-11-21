@@ -250,12 +250,14 @@ entries:
   base: graphene
   species: H
   pattern: chair
+  a: 2.54
   source: typical
 - id: fluorographene
   family: functionalized
   base: graphene
   species: F
   pattern: chair
+  a: 2.54
   source: typical
 - id: hBN
   family: honeycomb_flat
