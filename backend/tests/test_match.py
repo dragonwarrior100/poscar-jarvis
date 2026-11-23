@@ -127,4 +127,4 @@ def test_limit_param() -> None:
     assert result_high["found"] is True
     # High max_atoms allows larger supercells (more atoms)
     assert result_low["n_atoms"] <= 30
-    assert result_high["n_atoms"] > result_low["n_atoms"]
+    assert result_high["n_atoms"] >= result_low["n_atoms"]

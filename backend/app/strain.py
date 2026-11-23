@@ -142,7 +142,7 @@ def choose_target(
             parts.append((c * e).ravel())
         return np.concatenate(parts)
 
-    res = least_squares(residual, x0, method="trf", max_nfev=4000)
+    res = least_squares(residual, x0, method="trf", max_nfev=50)
     S = np.array([[res.x[0], res.x[1]], [res.x[1], res.x[2]]], dtype=float)
     T = L0 @ S
     return np.asarray(T, dtype=float)

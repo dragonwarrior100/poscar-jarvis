@@ -559,8 +559,8 @@ class MatchSpec(_Strict):
     """Limits for the commensurate-cell search when stacking components."""
 
     max_strain_pct: float = Field(default=5.0, gt=0, le=50)
-    #: §12: default cap 400 atoms, hard app cap 2000.
-    max_atoms: int = Field(default=400, ge=1, le=2000)
+    #: §12: default cap 200 atoms, hard app cap 2000.
+    max_atoms: int = Field(default=200, ge=1, le=2000)
     #: Component ids that may be strained to force a match; checked at the root.
     strain_on: list[str] = Field(default_factory=list)
 
