@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import yaml
+from pymatgen.core import Lattice, Structure
 from scipy.optimize import least_squares
 
 _STIFFNESS_PATH = Path(__file__).resolve().parent / "data" / "stiffness.yaml"
@@ -146,3 +147,121 @@ def choose_target(
     S = np.array([[res.x[0], res.x[1]], [res.x[1], res.x[2]]], dtype=float)
     T = L0 @ S
     return np.asarray(T, dtype=float)
+
+
+# ---------------------------------------------------------------------------
+# Task 16d1: applying strain and supercells to pymatgen Structures.
+# ---------------------------------------------------------------------------
+
+
+def supercell_inplane(structure: Structure, M: np.ndarray) -> Structure:
+    """Replicate ``structure`` in-plane by the 2x2 integer matrix ``M``.
+
+    Columns of M follow the same convention as the lattice: the new
+    in-plane lattice is L_new = L @ M (columns are lattice vectors).
+    Atoms are replicated (|det M| times as many), z coordinates are
+    unchanged, and the input structure is not modified.
+    """
+    Mi = np.round(np.asarray(M, dtype=float)).astype(int)
+    if Mi.shape != (2, 2):
+        raise ValueError(f"supercell_inplane expects a 2x2 matrix, got shape {Mi.shape}")
+    scaling = np.array(
+        [
+            [Mi[0, 0], Mi[1, 0], 0],
+            [Mi[0, 1], Mi[1, 1], 0],
+            [0, 0, 1],
+        ],
+        dtype=int,
+    )
+    out = structure.copy()
+    out.make_supercell(scaling)
+    return out
+
+
+def strain_to_target(
+    structure: Structure,
+    T: np.ndarray,
+    expected_report: dict[str, Any] | None = None,
+) -> tuple[Structure, dict[str, Any]]:
+    """Deform the in-plane lattice of ``structure`` to the target ``T``.
+
+    Columns of T are the new in-plane lattice vectors. Fractional
+    coordinates are unchanged, every atom keeps its Cartesian z, and the
+    c vector is untouched (no Poisson effect). A target that requires a
+    rotation of the in-plane lattice raises ValueError. The strain report
+    is recomputed from the final structure. If ``expected_report`` is
+    given and any principal strain differs by more than 0.01 percent,
+    RuntimeError is raised. The input structure is not modified.
+    """
+    L = np.asarray(structure.lattice.matrix[:2, :2], dtype=float).T
+    T = np.asarray(T, dtype=float)
+    if T.shape != (2, 2):
+        raise ValueError(f"strain_to_target expects a 2x2 target lattice, got shape {T.shape}")
+
+    F = deformation(L, T)
+    R, _U = polar(F)
+    angle = abs(np.degrees(np.arctan2(R[1, 0], R[0, 0])))
+    if angle > 1e-6:
+        raise ValueError(
+            f"target lattice requires an in-plane rotation of {angle:.6f} degrees; "
+            "rotation is not allowed, only pure strain"
+        )
+
+    new_matrix = structure.lattice.matrix.copy().astype(float)
+    new_matrix[0, :2] = T[:, 0]
+    new_matrix[1, :2] = T[:, 1]
+    new_struct = structure.copy()
+    new_struct.lattice = Lattice(new_matrix)
+
+    report = strain_report(L, new_struct.lattice.matrix[:2, :2].T)
+    if expected_report is not None:
+        for i in range(2):
+            if abs(report["principal_pct"][i] - expected_report["principal_pct"][i]) > 0.01:
+                raise RuntimeError(
+                    "expected_report mismatch: principal strain "
+                    f"{report['principal_pct'][i]:.6f}% differs from expected "
+                    f"{expected_report['principal_pct'][i]:.6f}% (tolerance 0.01%)"
+                )
+    return new_struct, report
+
+
+def user_strain_matrix(
+    kind: str,
+    pct: float,
+    direction: Any = None,
+) -> np.ndarray:
+    """Deformation gradient F for a user-requested in-plane strain.
+
+    kind "biaxial" or "hydrostatic": (1 + pct/100) * I.
+    kind "uniaxial": I + (pct/100) * n n^T with n the unit vector along
+    ``direction`` (a Cartesian 2-vector, which is normalized).
+    Unknown kinds raise ValueError naming the kind.
+    """
+    k = str(kind).strip().lower()
+    p = float(pct) / 100.0
+    if k in ("biaxial", "hydrostatic"):
+        return (1.0 + p) * np.eye(2)
+    if k == "uniaxial":
+        if direction is None:
+            raise ValueError("uniaxial strain requires a direction (Cartesian 2-vector)")
+        n = np.asarray(direction, dtype=float).reshape(-1)
+        if n.shape != (2,) or not np.all(np.isfinite(n)) or np.linalg.norm(n) < 1e-12:
+            raise ValueError(f"invalid direction for uniaxial strain: {direction!r}")
+        n = n / np.linalg.norm(n)
+        return np.eye(2) + p * np.outer(n, n)
+    raise ValueError(f"unknown strain kind {kind!r}: expected 'biaxial', 'hydrostatic' or 'uniaxial'")
+
+
+def applied_by(mismatch_pct: float, user_pct: float) -> str:
+    """Which strain source produced a request: 'mismatch', 'user' or 'both'.
+
+    A zero value means that source was not applied. If both are zero the
+    label defaults to 'mismatch'.
+    """
+    mis = abs(float(mismatch_pct)) > 1e-12
+    usr = abs(float(user_pct)) > 1e-12
+    if mis and usr:
+        return "both"
+    if usr:
+        return "user"
+    return "mismatch"
