@@ -29,8 +29,9 @@ are ever logged.
 Failure modes
 -------------
 * Real mode without ``ASU_API_KEY`` raises ``LLMError`` (the key value is never logged).
-* Transport: 30 s timeout, 2 retries with backoff on 429/5xx and network errors;
-  exhausted -> ``LLMError`` with the last HTTP status.
+* Transport: 300 s timeout (no retry on timeout — raises ``LLMError`` immediately);
+  2 retries with backoff on 429/5xx and network errors; exhausted -> ``LLMError``
+  with the last HTTP status.
 * Unsupported ``response_format``: detected on the first 400 mentioning it,
   retried once without the field and remembered for the process.
 * Unsupported ``reasoning_effort``: same detect-on-400, retry-without, remember
@@ -62,8 +63,9 @@ VOYAGER_BASE_URL = os.getenv("VOYAGER_BASE_URL", "https://openai.rc.asu.edu/v1")
 VOYAGER_MODEL = os.getenv("VOYAGER_MODEL", "glm-5-3")
 VOYAGER_REASONING_EFFORT = os.getenv("VOYAGER_REASONING_EFFORT", "low")
 
-#: AGENTS.md §6: 30 s timeout, 2 retries with backoff on 429/5xx.
-_TIMEOUT_S = 30.0
+#: AGENTS.md §6: 300 s timeout; timeouts are NOT retried (raise immediately),
+#: 2 retries with backoff on 429/5xx and network errors.
+_TIMEOUT_S = 300.0
 _TRANSPORT_RETRIES = 2
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 _BACKOFF_S = 0.6
@@ -140,9 +142,12 @@ def _chat_completion(
     """POST one chat completion, return the assistant content text.
 
     Retries 429/5xx and network errors up to :data:`_TRANSPORT_RETRIES` times
-    with backoff. A 400 that mentions ``response_format`` disables JSON mode for
+    with backoff. Timeouts are NOT retried: they raise ``LLMError`` immediately.
+    A 400 that mentions ``response_format`` disables JSON mode for
     the process and retries once immediately (not counted as a transport retry);
     ``reasoning_effort`` gets the same treatment. It is only sent when set.
+
+    Every attempt is logged with model, elapsed seconds and attempt number.
     """
     global _response_format_supported, _reasoning_effort_supported
     url = VOYAGER_BASE_URL.rstrip("/") + "/chat/completions"
@@ -163,15 +168,31 @@ def _chat_completion(
     for attempt in range(transport_attempts):
         if attempt:
             time.sleep(_BACKOFF_S * 2 ** (attempt - 1))
+        start = time.monotonic()
         try:
             with httpx.Client(timeout=_TIMEOUT_S) as client:
                 response = client.post(url, headers=_headers(), json=payload)
+        except httpx.TimeoutException as exc:
+            elapsed = time.monotonic() - start
+            log.warning(
+                "voyager attempt %d timed out after %.3f s (model=%s): %s",
+                attempt + 1, elapsed, VOYAGER_MODEL, exc,
+            )
+            raise LLMError(
+                f"voyager timed out after {elapsed:.1f} s "
+                f"(model={VOYAGER_MODEL}, timeout={_TIMEOUT_S} s)"
+            ) from exc
         except httpx.HTTPError as exc:
+            elapsed = time.monotonic() - start
             last_status, last_error = None, f"network error: {exc}"
-            log.warning("voyager attempt %d failed: %s", attempt + 1, last_error)
+            log.warning(
+                "voyager attempt %d failed after %.3f s (model=%s): %s",
+                attempt + 1, elapsed, VOYAGER_MODEL, last_error,
+            )
             continue
 
         if response.status_code == 200:
+            elapsed = time.monotonic() - start
             if want_json and _response_format_supported is None:
                 _response_format_supported = True
             if reasoning_effort is not None and _reasoning_effort_supported is None:
@@ -184,6 +205,10 @@ def _chat_completion(
                 ) from exc
             if not isinstance(content, str) or not content.strip():
                 raise LLMError("voyager returned an empty message")
+            log.info(
+                "voyager attempt %d took %.3f seconds (model=%s)",
+                attempt + 1, elapsed, VOYAGER_MODEL,
+            )
             return content
 
         last_status, last_error = response.status_code, response.text[:500]
@@ -221,8 +246,10 @@ def _chat_completion(
             )
         if response.status_code not in _RETRY_STATUS:
             raise LLMError(f"voyager HTTP {response.status_code}: {last_error}")
+        elapsed = time.monotonic() - start
         log.warning(
-            "voyager attempt %d got HTTP %d; retrying", attempt + 1, response.status_code
+            "voyager attempt %d took %.3f seconds (model=%s), got HTTP %d; retrying",
+            attempt + 1, elapsed, VOYAGER_MODEL, response.status_code,
         )
     raise LLMError(
         f"voyager unreachable after {transport_attempts} attempts "
