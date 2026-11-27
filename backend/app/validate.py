@@ -204,6 +204,12 @@ _E002_MIN_IMAGE_MOLECULE_ANG = 12.0
 #: strain-report component above this emits a W101 warning.
 _W101_PER_COMPONENT_PCT = 2.0
 
+#: Cap on the reduced atom count for which oxidation-state guessing is
+#: attempted. The guesser is combinatorial in the reduced coefficients;
+#: large coprime supercells can take tens of seconds. Info-only, so
+#: compositions above this cap report "no guess" instead.
+_OXI_GUESS_MAX_REDUCED_ATOMS = 50.0
+
 #: W102 — a lattice angle (alpha/beta/gamma) outside this range makes a
 #: skewed cell.
 _W102_MIN_ANGLE_DEG = 30.0
@@ -392,7 +398,13 @@ def _oxi_state_guess_info(structure: Structure) -> str:
     """
     # Plain element amounts so an oxidized input structure (Na+/Cl-) does not
     # confuse the guesser.
-    comp = Composition(dict(structure.composition.get_el_amt_dict()))
+    comp = Composition(dict(structure.composition.get_el_amt_dict())).reduced_composition
+    # Oxidation-state guessing is combinatorial in the reduced coefficients:
+    # large coprime supercells (e.g. a 309-atom heterostructure) can take
+    # tens of seconds. It is info-only, so skip it for compositions whose
+    # reduced atom count exceeds the cap and report "no guess" instead.
+    if comp.num_atoms > _OXI_GUESS_MAX_REDUCED_ATOMS:
+        return "oxidation states: no charge-neutral guess found (info only)"
     try:
         guesses = comp.oxi_state_guesses()
     except Exception as exc:  # noqa: BLE001 - info only, never fatal
@@ -445,7 +457,9 @@ def _oxi_state_charges(structure: Structure) -> Optional[dict[str, float]]:
     internally) — callers must then fall back to geometry only, never
     fake charges.
     """
-    comp = Composition(dict(structure.composition.get_el_amt_dict()))
+    comp = Composition(dict(structure.composition.get_el_amt_dict())).reduced_composition
+    if comp.num_atoms > _OXI_GUESS_MAX_REDUCED_ATOMS:
+        return None
     try:
         guesses = comp.oxi_state_guesses()
     except Exception as exc:  # noqa: BLE001 - info only, never fatal
