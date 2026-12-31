@@ -1,5 +1,5 @@
 /**
- * HistoryPanel — left-hand session history (AGENTS.md §9, Task 6).
+ * HistoryPanel — left-hand Builder history (AGENTS.md §9, Task 6).
  *
  * Builds are grouped under a header per chat session (chatId); within a group
  * the render order is the parent's choice (newest first). Clicking an entry
@@ -24,8 +24,9 @@ export interface HistoryEntry {
 }
 
 export interface HistoryPanelProps {
-  /** Builds from this session; render order is the parent's choice. */
+  /** The most recent builds in this browser, newest first. */
   entries: HistoryEntry[];
+  storage: 'loading' | 'saving' | 'saved' | 'memory' | 'clearFailed';
   /** Job id of the currently loaded build, if any. */
   selectedJobId?: string | null;
   /** Load the clicked build. */
@@ -43,29 +44,22 @@ interface ChatGroup {
   entries: HistoryEntry[];
 }
 
-/**
- * Group entries into consecutive chatId runs. History is newest-first, so a
- * chat's builds are adjacent; interleaving cannot happen in practice, but this
- * also tolerates it by starting a new run.
- */
+/** A resumed chat may have new versions interleaved with other builds. */
 function groupByChat(entries: HistoryEntry[]): ChatGroup[] {
-  const groups: ChatGroup[] = [];
+  const groups = new Map<string, ChatGroup>();
   for (const entry of entries) {
-    const last = groups[groups.length - 1];
-    if (last && last.chatId === entry.chatId) {
-      last.entries.push(entry);
-    } else {
-      groups.push({ chatId: entry.chatId, index: groups.length + 1, entries: [entry] });
-    }
+    const group = groups.get(entry.chatId);
+    if (group) group.entries.push(entry);
+    else groups.set(entry.chatId, {chatId: entry.chatId, index: groups.size + 1, entries: [entry]});
   }
-  return groups;
+  return Array.from(groups.values());
 }
 
 function formatTime(epochMs: number): string {
   const d = new Date(epochMs);
   return Number.isNaN(d.getTime())
     ? ''
-    : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    : d.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
 }
 
 function truncate(text: string, max: number): string {
@@ -74,6 +68,7 @@ function truncate(text: string, max: number): string {
 
 export default function HistoryPanel({
   entries,
+  storage,
   selectedJobId = null,
   onSelect,
   onClear,
@@ -88,17 +83,25 @@ export default function HistoryPanel({
         <h2 className="font-mono text-[11px] uppercase tracking-[0.3em] text-cyan-400">
           History
         </h2>
-        <span className="font-mono text-[11px] text-neutral-600">
+        <span className="font-mono text-[11px] text-neutral-400">
           {entries.length} {entries.length === 1 ? 'build' : 'builds'}
         </span>
       </header>
 
+      <p role="status" className={`px-4 pt-2 font-mono text-[11px] leading-relaxed ${
+        storage === 'memory' || storage === 'clearFailed' ? 'text-amber-200' : 'text-neutral-400'
+      }`}>
+        {storage === 'loading' ? 'Loading saved builds…'
+          : storage === 'saving' ? 'Updating history…'
+          : storage === 'memory' ? 'Storage unavailable. New builds stay in this tab only.'
+          : storage === 'clearFailed' ? 'Could not clear browser storage. Try again.'
+          : entries.length ? 'Saved in this browser · 50 max' : 'Up to 50 builds in this browser'}
+      </p>
+
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
         {entries.length === 0 ? (
           <p className="px-2 py-8 text-center font-mono text-xs leading-relaxed text-neutral-500">
-            No builds yet this session.
-            <br />
-            Your requests will appear here.
+            {storage === 'loading' ? '' : 'Your requests will appear here.'}
           </p>
         ) : (
           <ul className="space-y-2">
@@ -142,7 +145,7 @@ export default function HistoryPanel({
                           <span className="mt-0.5 block truncate font-mono text-[11px] text-neutral-500">
                             {entry.request ? truncate(entry.request, 60) : '—'}
                           </span>
-                          <span className="mt-0.5 block font-mono text-[11px] text-neutral-700">
+                          <span className="mt-0.5 block font-mono text-[11px] text-neutral-500">
                             {formatTime(entry.createdAt)}
                           </span>
                         </button>
@@ -156,12 +159,12 @@ export default function HistoryPanel({
         )}
       </div>
 
-      {entries.length > 0 && onClear && (
+      {(entries.length > 0 || storage === 'clearFailed') && onClear && (
         <footer className="border-t border-neutral-800 px-4 py-2">
           <button
             type="button"
             onClick={onClear}
-            className="font-mono text-[11px] uppercase tracking-widest text-neutral-600 underline decoration-dotted underline-offset-4 transition-colors hover:text-neutral-300"
+            className="font-mono text-[11px] uppercase tracking-widest text-neutral-400 underline decoration-dotted underline-offset-4 transition-colors hover:text-neutral-200"
           >
             Clear history
           </button>

@@ -401,13 +401,19 @@ export function WorkflowSidebar({w, baseFormula, open}: {
           </select>
           {!w.id && <button type="button" onClick={w.clearRecent} title="Forget local history" className={link}>Clear</button>}
         </div>}
+        {w.archived && run && <div className="space-y-1 rounded border border-amber-400/30 bg-amber-400/5 p-2 leading-relaxed text-amber-100">
+          <div className={small}>Saved copy · read-only</div>
+          <p>{run.updated ? new Date(run.updated * 1000).toLocaleString() : 'Last known state'} · Server unavailable</p>
+          {(run.status === 'queued' || run.status === 'running') && <p>Progress may have changed. Check Studio before starting again.</p>}
+          <button type="button" className={link} onClick={w.retry}>Check server</button>
+        </div>}
         {run && <p title={run.text} className="max-h-20 overflow-y-auto break-words leading-relaxed text-neutral-300">{run.text}</p>}
         {run?.parent_id && <button type="button" className={link} onClick={() => open(run.parent_id!)}>← Previous revision</button>}
       </div>
       {run && <Tabs items={['Cases','Settings']} active={tab} select={setTab} />}
       {run && tab === 'Cases' ? <Cases w={w} run={run} /> :
         <div className="min-h-0 overflow-y-auto">
-          {run && <p className="px-4 pt-3 text-neutral-400">Changes apply to the next revision. Rerun keeps the plan and skips the planner.</p>}
+          {run && !w.archived && <p className="px-4 pt-3 text-neutral-400">Changes apply to the next revision. Rerun keeps the plan and skips the planner.</p>}
           <Setup w={w} baseFormula={baseFormula}/>
         </div>}
     </aside>
@@ -501,7 +507,7 @@ function Report({w, run}: {w: Workflow; run: Run}) {
         <summary className={drawer}>View plan</summary>
         <pre className={mono}>{JSON.stringify(run.plan, null, 2)}</pre>
       </details>}
-      {!run.studio && ['complete', 'partial'].includes(run.status) && run.cases.some(item => item.formula) &&
+      {!w.archived && !run.studio && ['complete', 'partial'].includes(run.status) && run.cases.some(item => item.formula) &&
         <div className="space-y-3 border-t border-neutral-800 pt-3">
           <h3 className={small}>Gaudi Studio</h3>
           <p>Run the exported studio folder in Studio. Load its results ZIP to create another revision.</p>
@@ -549,7 +555,7 @@ export function WorkflowInspector({w}: {w: Workflow}) {
   );
 }
 
-export function WorkflowBar({w}: {w: Workflow}) {
+export function WorkflowBar({w, fill}: {w: Workflow; fill: (choice: string) => void}) {
   const {run, error, connection, previewError} = w;
   return (
     <div className="shrink-0 space-y-2 border-t border-neutral-800 bg-neutral-950/95 px-4 py-3 font-mono text-xs text-neutral-300">
@@ -558,10 +564,18 @@ export function WorkflowBar({w}: {w: Workflow}) {
           <div role="status" className="break-words text-cyan-200">
             {w.sendingLabel || run?.stage || 'Loading workflow…'}
           </div>
-          {run && <div className={small}>{run.status} · {run.done} / {run.total} cases</div>}
+          {run && <div className={small}>{w.archived ? 'Last known · ' : ''}{run.status}
+            {run.total > 0 ? ' · ' + run.done + ' / ' + run.total + ' cases' : ''}
+          </div>}
+          {run && !w.archived && w.backup && <p className="text-[11px] text-neutral-400">{w.backup}</p>}
         </div>
-        {run && ['complete','partial'].includes(run.status) &&
-          <a className={action + ' shrink-0'} href={w.bundle} download>Export ZIP ↓</a>}
+        {run && w.bundle && ['complete','partial'].includes(run.status) &&
+          <a className={action + ' shrink-0'} href={w.bundle} download={'jarvis-' + run.id.slice(0,10) + '.zip'}>Export ZIP ↓</a>}
+      </div>}
+      {!!run?.choices?.length && !w.locked && !connection && <div className="flex flex-wrap items-center gap-2">
+        <span className="text-neutral-400">Pick a batch, then press Revise</span>
+        {run.choices.map(choice => <button type="button" key={choice} className={action}
+          onClick={() => fill(choice)}>{choice}</button>)}
       </div>}
       {w.running && run && <progress aria-label="Workflow progress" className="block h-1 w-full accent-cyan-400"
         value={run.total > 0 ? Math.min(run.done,run.total) : undefined} max={run.total || 1}/>}
@@ -599,6 +613,10 @@ export function WorkflowStart({w, fill}: {w: Workflow; fill: (text: string) => v
             ? 'Run as is to skip the planner, or describe how to transform the inputs. Each file becomes a separate case.'
             : 'Speak or type a request below. Select any case to inspect its structure, then refine the whole batch in your next message.'}
         </p>
+        {!w.inputs.length && !w.useBase && <button type="button" className={action}
+          onClick={() => fill('Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.')}>
+          Size a FeNiZnCr sweep · 2×2×2 FCC
+        </button>}
         <button type="button" onClick={() => fill(text)}
           className="group block w-full rounded-md border border-cyan-400/30 bg-cyan-400/[0.04] px-4 py-3 text-left transition-colors hover:border-cyan-400/70 hover:bg-cyan-400/10">
           <span className={row + ' mb-2 font-mono text-[11px] uppercase tracking-widest text-cyan-300'}>

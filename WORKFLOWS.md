@@ -27,7 +27,7 @@ Use [POSCAR-JARVIS-Voyager.yaml](k8s/preview/POSCAR-JARVIS-Voyager.yaml). This s
 3. Open the test Service on port **8888** using the private application link. If the portal has no link and you have kubectl access, run the port-forward below and open [localhost:8888](http://localhost:8888). The app has no built-in login. Use an isolated project with restricted network access. Do not expose this Service publicly.
 4. Select **Workflow → Connection checks → Test connections**. Check for **Live results**. **Present** only confirms a Secret value was injected. The next rows test the actual services. **Copy summary** gives the check results without the prompt or credentials.
 5. Leave **Gaudi MLIP** on **Skip** and turn literature review off for the first request. Try “Use Materials Project mp-149 to make a 2×2×2 supercell of bulk silicon. Prepare one VASP relaxation.” Inspect the structure and VASP tab. Turn on literature review and rerun to check the returned references.
-6. When Studio is ready, select **Pre-relax all**, **Fixed cell**, a force target of **0.03 eV/Å**, and **Rerun** on the one-case plan. This starts actual Gaudi work. The cap is 1,000 FIRE steps, with early stopping on convergence. Verify the force, geometry and convergence status before VASP. **Export ZIP** before deleting or replacing the pod. Workflow history lives in the container's temporary storage. No Slurm job is submitted by the app.
+6. When Studio is ready, select **Pre-relax all**, **Fixed cell**, a force target of **0.03 eV/Å**, and **Rerun** on the one-case plan. This starts actual Gaudi work. The cap is 1,000 FIRE steps, with early stopping on convergence. Verify the force, geometry and convergence status before VASP. **Export ZIP** before deleting or replacing the pod. The standard preview keeps server files on temporary storage. No Slurm job is submitted by the app.
 
 ```bash
 kubectl -n YOUR_NAMESPACE port-forward service/poscar-jarvis-test 8888:8888
@@ -36,7 +36,7 @@ kubectl -n YOUR_NAMESPACE port-forward service/poscar-jarvis-test 8888:8888
 The checks make short model requests for Builder, Planner and Research, embed test text when enabled, look up silicon directly through Materials Project, query OpenAlex, check the Studio session page and test a disposable S3 object when storage is configured. They use fixed public inputs and never call the Studio launch or Slurm endpoints. A successful check does not establish scientific accuracy, HPU availability, full-text coverage or model quality. The test deployment uses `/healthz` to keep the UI available if keys are missing. `/readyz` still returns HTTP 503 without both keys.
 
 - **Missing keys** — Confirm the namespace and the `ASU_API_KEY` and `MP_API_KEY` entries of `materials-project-keys`. Restart the test pod after changing Secrets. Never paste values into the chat or manifest.
-- **S3 error** — Check the existing endpoint, bucket, access key ID and secret access key. This pilot falls back to memory if any of those are absent. S3 storage for individual builds does not persist Workflow runs.
+- **S3 error** — Check the existing endpoint, bucket, access key ID and secret access key. Builder downloads use the POSCAR that is already displayed. The server writes a private copy under `POSCAR_DIR` (default `/tmp/poscar-jarvis-poscars`) before attempting an optional S3 backup. If disk writes fail the server falls back to worker memory. S3 backups do not include Workflow runs.
 - **Studio unavailable** — Check the separate Studio Service on port 8888. Leave Gaudi on Skip to use manual ZIP transfer.
 - **ImagePullBackOff** — Check that the preview build published `workflow-preview` and that the pod references that tag.
 - **Cleanup** — Delete only the `poscar-jarvis-test` Deployment and Service. If you deployed the old bundled pilot, its `poscar-jarvis-test-<digest>-<part>` ConfigMaps are unused after the new pod starts. Preserve all Secrets, Studio, and the production app.
@@ -89,11 +89,30 @@ kubectl port-forward service/poscar-jarvis 8000:80
 
 Leave `DEV_MOCK` unset for live operation. Start with a small known parent and **Skip**, inspect the generated inputs, then test one Studio case. Setting a Studio URL enables **Screen** by default when opening Workflow unless `WORKFLOW_DEFAULT_MODE=off` is set, as in the test manifest. Running it dispatches real HPU work. The app never calls Slurm itself.
 
-**Storage and privacy.** Requests, attached scripts, revisions, structures, evidence and exports are stored locally in private run directories. The default filesystem is ephemeral and has no automatic expiry. Download important archives before restarting or replacing the pod. For history across restarts, mount a private writable volume supporting file locks at `WORKFLOW_DIR`. Monitor space and remove expired, inactive revision trees by retention policy. Clearing browser history only removes local references. Saving script profiles in browser storage is opt-in. Queue limits are per web worker. If a worker dies, the next status read marks the job interrupted. Check Studio before relaunching.
+## Keeping work across restarts
+
+The browser keeps up to 50 Builder versions and 40 recent Workflow IDs on this device and site. Use a private browser profile. Saved data includes prompts, structures, settings, seeds and results. Browser storage can be disabled, full or cleared. Save valuable files separately.
+
+- **Download POSCAR** uses the exact displayed structure, even when S3 is down.
+- Workflow saves the last status while you watch. Keep the page open until **Saved in this browser** appears for a finished run. It saves case previews, VASP details and a copy of the ZIP for runs without submitted profiles. Export archives containing scripts yourself. Profile storage remains opt-in.
+- A live server record takes priority. **Saved copy** means a read-only snapshot. **Use request** copies the request and settings into a new draft with Gaudi off. Attach any files needed and supply missing context for a revision. This never resumes or relaunches jobs. If a previous worker died, check Studio before you run again.
+- Older entries can contain just an ID. **Forget this run** removes an unavailable entry. **Clear** in Builder or Workflow removes that history from this browser. It leaves files on the server untouched.
+
+For full revision history on the server across pod replacements, use the [persistent preview](k8s/preview/POSCAR-JARVIS-Persistent.yaml) instead of the standard preview. Apply the complete file in your private namespace. Both target the same Deployment and Service. Export existing temporary files before switching. They are not migrated automatically.
+
+This optional manifest requests a 2 GiB ReadWriteOnce volume from the default StorageClass. It must support file locks, UID 1000 ownership and private file modes (0700 directories and 0600 POSCAR files). It mounts separate directories for Builder and Workflow. Keep the claim when restarting or upgrading. Run folders include uploaded scripts and have no automatic expiry. Monitor capacity and clean up inactive revisions as needed. If the claim cannot bind in your namespace, the standard preview can still use browser history.
 
 ## Working in English
 
 Start with a prompt, select the current Builder intent as a parent, or add POSCARs individually or as a folder. The current intent is rebuilt with its seed unless overridden. Upload the precise POSCAR if you need an exact historical file. The planner can see the prompt, prior plan, current intent and upload names. Geometry is constructed in Python. The planner receives neither submit scripts nor uploaded coordinates.
+
+**Count a bulk alloy sweep before running it**
+
+Choose **Size a FeNiZnCr sweep** or enter “Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.” For a first test turn research off and choose **Skip**. This simple bulk FCC request uses a local grid planner and the Ni prototype. It needs no live AI or Materials Project call. A conventional 32-site cell gives 6,545 integer compositions including pure endpoints, or 19,635 requests before deduplication. The application limit is per run. It bounds memory, export size and dispatches.
+
+Select **Full batch 1** and press **Revise** to build the first 85 compositions. Follow the next batch prompt or type **Full batch 2** through **Full batch 77**. One batch runs at a time. For a shorter check, **25% steps** requests 35 compositions with three arrangements (105 attempts). Only one arrangement is possible for each pure endpoint. Exact repeats are skipped. Structures can still be symmetry equivalent. These are unrelaxed starting configurations on the fixed parent lattice.
+
+Automatic counting supports simple bulk FCC prompts with two to four element symbols, up to 128 sites, and numeric replica counts. Other requests use the general planner. The planning stage shows elapsed time and stops waiting after 90 seconds. A request already sent to the model may still finish upstream.
 
 **Catalyst screen**
 

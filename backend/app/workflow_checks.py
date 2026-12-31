@@ -87,10 +87,32 @@ def _studio() -> str:
     return "Studio page reachable. No job started."
 
 
+class _WorkspaceError(Exception):
+    """Only fixed descriptions may cross the diagnostics boundary."""
+
+
 def _s3() -> str:
     result = storage.diagnostics()
     if result.get("mode") != "s3" or result.get("ok") is not True:
-        raise ValueError
+        kind = result.get("error")
+        if result.get("mode") == "memory":
+            reason = "Workspace client unavailable. Check the endpoint, bucket and both keys."
+        elif kind in {
+            "timed out",
+            "ReadTimeoutError",
+            "ConnectTimeoutError",
+            "EndpointConnectionError",
+        }:
+            reason = (
+                "Could not reach S3 in time. Check the workspace endpoint and network."
+            )
+        elif kind == "ClientError":
+            reason = "S3 rejected the probe. Check bucket, prefix and write, read and delete permissions."
+        else:
+            reason = "Could not verify the workspace backup."
+        raise _WorkspaceError(
+            reason + " Download POSCAR works from the displayed result."
+        )
     return "Wrote, read and deleted a temporary test object."
 
 
@@ -98,6 +120,8 @@ def _probe(name: str, call: Callable[[], str]) -> Check:
     # Never expose upstream bodies, exception messages, service URLs or session tokens.
     try:
         return _row(name, "ok", call())
+    except _WorkspaceError as exc:
+        return _row(name, "error", str(exc))
     except llm.LLMError as exc:
         # Only surface a numeric status from our client's fixed error templates.
         code = re.match(
@@ -196,5 +220,10 @@ def _run_checks() -> dict:
         elif pending[name] in done:
             rows.append(pending[name].result())
         else:
-            rows.append(_row(name, "error", "Check timed out."))
+            detail = (
+                "S3 check timed out. Download POSCAR works from the displayed result."
+                if name == "S3"
+                else "Check timed out."
+            )
+            rows.append(_row(name, "error", detail))
     return {"mode": "mock" if mock else "live", "checks": rows}

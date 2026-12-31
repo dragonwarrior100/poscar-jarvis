@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { readHistory, removeHistory, writeHistory } from './historyDb';
 import type { BuildResult, Intent } from './api';
 
 export interface WorkflowConfig {
@@ -61,6 +62,10 @@ interface Row {
   group?: string;
 }
 export interface Run extends Options {
+  updated: number;
+  choices?: string[];
+  alloy_request?: string;
+  cache_bundle?: boolean;
   id: string;
   text: string;
   parent_id: string | null;
@@ -126,12 +131,79 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const { detail } = await res.json().catch(() => ({}));
     if (Array.isArray(detail)) {
-      throw new Error(detail.slice(0, 4).map(item =>
+      throw new WorkflowHttpError(res.status, detail.slice(0, 4).map(item =>
         [item.loc?.slice(1).join('.'), item.msg].filter(Boolean).join(' · ')).join('\n'));
     }
     throw new WorkflowHttpError(res.status, typeof detail === 'string' ? detail : 'Request failed (HTTP ' + res.status + ')');
   }
   return res.status === 204 ? undefined as T : res.json();
+}
+
+async function readRun(id: string, signal: AbortSignal): Promise<Run> {
+  try {
+    return await request<Run>(API + '/status?uid=' + encodeURIComponent(id), {signal});
+  } catch (err) {
+    // Older servers only expose the path route. A proxy 404 is not proof of a lost run.
+    if (!(err instanceof WorkflowHttpError) || ![404, 422].includes(err.status) || err.message === 'Run or candidate not found') throw err;
+    return request<Run>(path(id), {signal});
+  }
+}
+
+const historyPage = (index: number) => 'page-' + (index - index % 8);
+async function savedCase(run: Run, cid: string, key: string): Promise<Detail> {
+  const page = historyPage(run.cases.findIndex(c => c.id === cid));
+  const batch = await readHistory<Record<string, Detail>>(run.id, page);
+  const item = batch?.[cid] ?? await readHistory<Detail>(run.id, 'preview-' + key);
+  if (!item) throw new Error('This structure was not saved before the server became unavailable.');
+  return item;
+}
+
+// Copy small pages after the server finishes so a 256-case batch does not
+// require 256 parallel requests or a single very large browser transaction.
+const saving = new Map<string, AbortController>();
+async function cacheRun(run: Run): Promise<string> {
+  const {id, cases, updated} = run;
+  saving.get(id)?.abort();
+  const ac = new AbortController();
+  saving.set(id, ac);
+  const {signal} = ac;
+  try {
+    await writeHistory(id, 'run', run);
+    if (busy(run)) return 'Progress saved in this browser';
+    const hasZip = ['partial', 'complete'].includes(run.status);
+    if (await readHistory<number>(id, 'ready') !== updated || !updated) {
+      let incomplete = false;
+      for (let offset = 0; offset < cases.length; offset += 8) {
+        if (signal.aborted) return '';
+        const rows = cases.slice(offset, offset + 8).filter(c => c.formula);
+        if (!rows.length) continue;
+        try {
+          const page = await request<Record<string, Detail>>(path(id) + '/history?offset=' + offset, {signal});
+          if (!rows.every(c => page[c.id]?.build?.poscar)) throw new Error('Incomplete page');
+          if (signal.aborted) return '';
+          await writeHistory(id, historyPage(offset), page);
+        } catch (err) {
+          if (signal.aborted) return '';
+          incomplete = true;
+          if (err instanceof WorkflowHttpError && err.status === 404) break;
+        }
+      }
+      // Only the server can attest that this archive contains no submit scripts.
+      if (hasZip && run.cache_bundle) {
+        const response = await fetch(path(id) + '/bundle', {signal, cache: 'no-store'});
+        if (!response.ok || !response.headers.get('Content-Type')?.includes('application/zip')) throw new Error('ZIP unavailable');
+        const zip = await response.blob();
+        if (signal.aborted) return '';
+        await writeHistory(id, 'bundle', zip);
+      }
+      if (signal.aborted) return '';
+      if (incomplete) return 'Some previews could not be saved · export available results';
+      await writeHistory(id, 'ready', updated);
+    }
+    return hasZip && !run.cache_bundle ? 'Details saved · export ZIP separately to keep scripts' : 'Saved in this browser';
+  } finally {
+    if (saving.get(id) === ac) saving.delete(id);
+  }
 }
 
 function loadList<T>(key: string, valid: (value: T) => boolean): T[] {
@@ -162,14 +234,19 @@ export function useWorkflow(
   const [inputs, setInputs] = useState<PoscarInput[]>([]);
   const [useBase, setUseBase] = useState(false);
   const [recent, setRecent] = useState(() =>
-    loadList<string>(HISTORY, id => typeof id === 'string' && /^[\w-]+$/.test(id)));
+    loadList<string>(HISTORY, id => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id)));
   const [id, setId] = useState('');
   const [run, setRun] = useState<Run | null>(null);
+  const [archived, setArchived] = useState(false);
+  const [missing, setMissing] = useState(false);
+  const [backup, setBackup] = useState('');
+  const [savedUrl, setSavedUrl] = useState('');
   const hydrated = useRef('');
   const [selected, select] = useState('');
   const [preview, setPreview] = useState<{ key: string; item: Detail } | null>(null);
   const [previewError, setPreviewError] = useState('');
   const [error, setError] = useState('');
+  const [configError, setConfigError] = useState('');
   const [connection, setConnection] = useState('');
   const [attempt, retry] = useState(0);
   const sending = useRef(false);
@@ -177,9 +254,9 @@ export function useWorkflow(
   const notify = useRef('');
   const finish = useRef(onFinish);
   finish.current = onFinish;
-  const running = busy(run);
-  const pending = !!sendingLabel || (!!id && !run && !connection);
-  const locked = pending || running;
+  const running = !archived && busy(run);
+  const pending = !!sendingLabel || (!!id && !run && !connection && !missing);
+  const locked = pending || running || archived || missing;
   const current = run?.cases.find(c => c.id === selected) ??
     run?.cases.find(c => c.formula && !c.error) ?? run?.cases.find(c => c.formula);
   const detailKey = current?.formula && run ? JSON.stringify(
@@ -192,25 +269,38 @@ export function useWorkflow(
     const ac = new AbortController();
     request<WorkflowConfig>(API + '/config', {signal: ac.signal}).then(data => {
       if (ac.signal.aborted) return;
-      setConnection('');
+      setConfigError('');
       setConfig(data);
-      setOptions(prev => ({ ...prev, mode: data.gaudi && data.auto_screen !== false ? 'screen' : 'off' }));
+      if (!id) setOptions(prev => ({ ...prev, mode: prev.seed == null && data.gaudi && data.auto_screen !== false ? 'screen' : 'off' }));
     }).catch(err => {
-      if (!ac.signal.aborted) setConnection(message(err));
+      if (!ac.signal.aborted) setConfigError(message(err));
     });
     return () => ac.abort();
-  }, [active, attempt, config]);
+  }, [active, attempt, config, id]);
 
   useEffect(() => {
-    if (!config || !id || !active) return;
+    if (!id || !active) return;
     const ac = new AbortController();
     let timer = 0;
+    let previousUpdate: number | undefined;
     async function poll() {
       try {
-        const data = await request<Run>(API + '/status?uid=' + encodeURIComponent(id), {signal: ac.signal});
+        const data = await readRun(id, ac.signal);
         if (ac.signal.aborted) return;
+        if (data.id !== id || !Array.isArray(data.cases)) throw new Error('Invalid workflow status response');
+        setArchived(false);
+        setMissing(false);
         setRun(data);
-        if (hydrated.current !== id && !busy(data)) {
+        if (!data.updated || data.updated !== previousUpdate) {
+          previousUpdate = data.updated;
+          const report = (value: string) => {
+            if (!ac.signal.aborted && previousUpdate === data.updated) setBackup(value);
+          };
+          report('Saving to browser…');
+          void cacheRun(data).then(report).catch(() =>
+            report('Browser copy incomplete · keep this page open and export available results'));
+        }
+        if (hydrated.current !== id && !busy(data) && config) {
           // Restore the options that produced this revision. Shell scripts are
           // supplied only by the browser, never by the planner or a paper.
           const {model, cell, mode, keep, batch, fmax, seed, settings, research} = data;
@@ -226,12 +316,25 @@ export function useWorkflow(
         }
       } catch (err) {
         if (ac.signal.aborted) return;
-        if (err instanceof WorkflowHttpError && err.status === 404) {
-          setRun(previous => previous ? {...previous, status: 'failed', stage: 'Run unavailable'} : null);
-          setConnection('This run could not be found. If the pod restarted, check Studio for an existing job before starting a new run.');
+        const lost = err instanceof WorkflowHttpError && err.status === 404 && err.message === 'Run or candidate not found';
+        const copy = await readHistory<Run>(id, 'run').catch(() => undefined);
+        if (ac.signal.aborted) return;
+        if (copy?.id === id) {
+          setRun(copy);
+          setArchived(true);
+          setMissing(false);
+          const {model, cell, mode, keep, batch, fmax, seed, settings, research} = copy;
+          setOptions({model, cell, mode, keep, batch, fmax, seed, settings, research});
+          hydrated.current = '';
+        } else if (lost) {
+          setRun(null);
+          setMissing(true);
+        }
+        if (lost) {
+          setConnection('');
           return;
         }
-        setConnection(message(err));
+        setConnection(message(err) + ' · retrying the server');
         timer = window.setTimeout(poll, 6000);
       }
     }
@@ -239,21 +342,48 @@ export function useWorkflow(
     return () => { ac.abort(); window.clearTimeout(timer); };
   }, [active, attempt, config, id]);
 
-  // Only request coordinates for the visible row. Never display a stale structure
-  // while a second selection or a completed Gaudi result is being fetched.
+  useEffect(() => {
+    if (!archived || !id) return;
+    let abandoned = false;
+    let url = '';
+    void readHistory<Blob>(id, 'bundle').then(zip => {
+      if (zip && !abandoned) {
+        url = URL.createObjectURL(zip);
+        setSavedUrl(url);
+      }
+    }).catch(() => undefined);
+    return () => { abandoned = true; if (url) URL.revokeObjectURL(url); setSavedUrl(''); };
+  }, [archived, id]);
+
+  // Always match the case and stage before showing a structure.
   useEffect(() => {
     setPreviewError('');
     if (!active || !detailKey || !current) return;
     const ac = new AbortController();
-    request<Detail>(path(id) + '/cases/' + encodeURIComponent(current.id), {signal: ac.signal})
-      .then(item => {
-        if (!ac.signal.aborted) setPreview({key: detailKey, item});
+    const load = archived && run
+      ? savedCase(run, current.id, detailKey)
+      : request<Detail>(path(id) + '/cases/' + encodeURIComponent(current.id), {signal: ac.signal});
+    load.then(item => {
+        if (ac.signal.aborted) return;
+        setPreview({key: detailKey, item});
+        if (!archived) void writeHistory(id, 'preview-' + detailKey, item).catch(() => undefined);
       })
       .catch(err => {
-        if (!ac.signal.aborted) setPreviewError(message(err));
+        if (ac.signal.aborted) return;
+        if (!archived && err instanceof WorkflowHttpError && err.status === 404 && run) {
+          // If the pod changed between two case clicks, recover immediately.
+          void savedCase(run, current.id, detailKey).then(item => {
+            if (ac.signal.aborted) return;
+            setPreview({key: detailKey, item});
+            setArchived(true);
+            // The server may still have the run but be missing a single case.
+            // Leave Retry manual to avoid re-requesting that case in a loop.
+            setConnection('Showing the saved case because the server copy is unavailable.');
+          }).catch(() => { if (!ac.signal.aborted) setPreviewError(message(err)); });
+        } else setPreviewError(message(err));
       });
     return () => ac.abort();
-  }, [active, attempt, current?.id, detailKey, id]);
+  }, [active, archived, attempt, current?.id, detailKey, id, running]);
 
   useEffect(() => {
     try {
@@ -265,6 +395,12 @@ export function useWorkflow(
   }, [profiles, remember]);
 
   function saveRecent(next: string[]) {
+    for (const old of recent) {
+      if (!next.includes(old)) {
+        saving.get(old)?.abort();
+        void removeHistory(old).catch(() => setError('Could not clear browser history. Clear site data in your browser.'));
+      }
+    }
     setRecent(next);
     try { localStorage.setItem(HISTORY, JSON.stringify(next)); }
     catch { setError('Run IDs are available only until this page closes.'); }
@@ -276,6 +412,9 @@ export function useWorkflow(
     setError('');
     setConnection('');
     setRun(null);
+    setBackup('');
+    setMissing(false);
+    setArchived(false);
     setPreview(null);
     setInputs([]);
     setUseBase(false);
@@ -284,6 +423,26 @@ export function useWorkflow(
     if (!next) setOptions({...DEFAULTS, mode: config?.gaudi && config.auto_screen !== false ? 'screen' : 'off'});
     setId(next);
     if (created) saveRecent([next, ...recent.filter(item => item !== next)].slice(0, 40));
+  }
+
+  function forget() {
+    open('');
+    saveRecent(recent.filter(item => item !== id));
+  }
+
+  function restore() {
+    if (!archived || !run) return;
+    const {model, cell, keep, batch, fmax, seed, settings, research} = run;
+    open('');
+    setOptions({model, cell, mode: 'off', keep, batch, fmax, seed, settings, research});
+  }
+
+  function accept(result: {id: string; initial?: Run}) {
+    open(result.id, true);
+    if (result.initial?.id === result.id) {
+      setRun(result.initial);
+      void writeHistory(result.id, 'run', result.initial).catch(() => undefined);
+    }
   }
 
   async function action(label: string, fn: () => Promise<void>) {
@@ -304,10 +463,10 @@ export function useWorkflow(
         ...(run ? { parent_id: run.id } : useBase && base ? { base, seed: options.seed ?? baseSeed ?? undefined } : {}),
         ...(inputs.length ? { inputs } : {}),
       };
-      const result = await request<{ id: string }>(API, {
+      const result = await request<{id: string; initial?: Run}>(API, {
         method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
       });
-      open(result.id, true);
+      accept(result);
       onSent();
     });
   }
@@ -324,8 +483,8 @@ export function useWorkflow(
       if (file.size > 64 * 1024 ** 2) throw new Error('Studio results must be 64 MiB or smaller.');
       const body = new FormData();
       body.append('file', file);
-      const result = await request<{id: string}>(path(id) + '/import', {method:'POST', body});
-      open(result.id, true);
+      const result = await request<{id: string; initial?: Run}>(path(id) + '/import', {method:'POST', body});
+      accept(result);
     });
   }
 
@@ -359,11 +518,12 @@ export function useWorkflow(
   }
 
   return {
+    archived, missing, forget, restore, backup,
     config, run, id, open, submit, cancel, recent, clearRecent: () => saveRecent([]),
     options, setOptions, inputs, setInputs, attach, profiles, setProfiles, remember, setRemember,
     useBase, setUseBase, running, pending, locked, sendingLabel, current, select,
-    detail, previewError, error, setError, connection, retry: () => retry(n => n + 1),
-    importResults, bundle: path(id) + '/bundle',
+    detail, previewError, error, setError, connection: configError || connection, retry: () => retry(n => n + 1),
+    importResults, bundle: archived ? savedUrl : path(id) + '/bundle',
   };
 }
 

@@ -1,19 +1,21 @@
-"""S3-backed key/value store with an in-memory fallback.
+"""Builder artifacts use a private local store with optional S3 backups.
 
-Every S3 interaction is bounded by ``_STORAGE_TIMEOUT_S`` (wall clock): the
-call runs on a daemon thread and is abandoned if it exceeds the budget, so a
-hung S3 endpoint can never stall a request. A read that exceeds its budget
-raises :class:`StorageTimeout` so callers can map it to 504. Failed or
-timed-out writes (and failed reads) log a sanitized warning (never key
-material) and fall back to the in-memory store. In DEV_MOCK mode the client
-is never created and everything is memory.
+Other keys, including the Materials Project cache, remain S3-first. All S3
+operations and Builder reads/writes have wall-clock budgets. Mock mode uses
+only process memory.
 """
 
 import logging
 import os
+import re
+import stat
+import tempfile
 import threading
+import time
 import uuid
-from typing import Any, Callable
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 DEV_MOCK = os.getenv("DEV_MOCK") == "1"
@@ -24,6 +26,11 @@ _STORAGE_TIMEOUT_S = 10.0
 
 #: Budget (seconds) for the full diagnostics put/get/delete probe.
 _DIAG_TIMEOUT_S = 30.0
+
+# A remote filesystem can stall in stat, read, fsync or rename. Limit both
+# how long one file can delay a request and how many blocked threads can linger.
+_LOCAL_BUDGET_S = 0.5
+_LOCAL_SLOTS = threading.BoundedSemaphore(8)
 
 _memory: dict[str, bytes] = {}
 _memory_lock = threading.Lock()
@@ -41,7 +48,7 @@ class StorageTimeout(Exception):
 
 #: Backwards-compatible aliases (module namespace) for the timeout signal.
 StorageTimeoutError = StorageTimeout
-TimeoutError = StorageTimeout  # noqa: A001 - deliberate builtin shadow, per contract
+TimeoutError = StorageTimeout
 
 
 def _exc_name(e: BaseException) -> str:
@@ -59,7 +66,12 @@ def _init() -> None:
     # partial credentials to the default AWS endpoint or a fallback bucket.
     if os.getenv("S3_REQUIRE_WORKSPACE") == "1" and not all(
         os.getenv(key, "").strip()
-        for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL", "S3_BUCKET")
+        for key in (
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ENDPOINT_URL",
+            "S3_BUCKET",
+        )
     ):
         _s3 = None
         return
@@ -102,15 +114,15 @@ def _key(key: str) -> str:
 
 
 def _with_timeout(
-    fn: Callable[[], Any], description: str, timeout: float
+    fn: Callable[[], Any], description: str, timeout: float, *, local: bool = False
 ) -> tuple[bool, Any]:
     """Run ``fn()`` under a wall-clock deadline on a daemon thread.
 
-    Returns ``(True, result)`` on success and ``(False, None)`` on timeout or
-    error, after logging a warning. The abandoned thread keeps running in the
-    background but is a daemon, so it never blocks process exit and its
-    eventual result is discarded.
+    Returns ``(True, result)`` on success, ``(False, exception)`` on failure, or
+    ``(False, None)`` if the deadline or local concurrency limit was reached.
+    A stalled daemon keeps its local slot until its filesystem call returns.
     """
+    backend = "Local" if local else "S3"
     box: dict[str, tuple[bool, Any]] = {}
 
     def run() -> None:
@@ -118,66 +130,207 @@ def _with_timeout(
             box["r"] = (True, fn())
         except Exception as e:  # noqa: BLE001 - caller decides how to degrade
             box["r"] = (False, e)
+        finally:
+            if local:
+                _LOCAL_SLOTS.release()
 
     thread = threading.Thread(
-        target=run, daemon=True, name=f"poscar-s3-{description}"
+        target=run, daemon=True, name=f"poscar-{backend}-{description}"
     )
-    thread.start()
+    if local and not _LOCAL_SLOTS.acquire(blocking=False):
+        return False, None
+    try:
+        thread.start()
+    except RuntimeError as exc:
+        if local:
+            _LOCAL_SLOTS.release()
+        return False, exc
     thread.join(timeout)
     if thread.is_alive():
-        log.warning("S3 %s timed out after %.1fs", description, timeout)
+        log.warning("%s %s timed out after %.1fs", backend, description, timeout)
         return False, None
     ok, value = box.get("r", (False, None))
     if not ok and value is not None:
         # Sanitized: type name only, never str(e) — boto3 messages embed
         # bucket names and endpoint URLs.
-        log.warning("S3 %s failed; degrading to memory: %s", description, _exc_name(value))
+        log.warning("%s %s failed: %s", backend, description, _exc_name(value))
     return ok, value
 
 
-def put(key: str, data: bytes, timeout: float | None = None) -> bool:
-    """Best-effort write: S3 within the timeout, then memory fallback.
+# Only UUID Builder outputs are eligible for filesystem storage. Never map
+# general S3 keys, user paths, or the configurable S3 prefix onto the volume.
+_ARTIFACT = re.compile(
+    r"poscars/([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/(POSCAR|meta\.json)"
+)
+_BACKUP_BUDGET_S = 2.0
 
-    Returns True only when the S3 write succeeded. On timeout or S3 failure
-    the payload still lands in the in-memory store (so this process can keep
-    serving it), a sanitized warning is logged, and False is returned so the
-    caller can warn that the artifact may not survive this process. In
-    DEV_MOCK mode (no S3 client) the memory store *is* the store and True is
-    returned on a successful memory write.
-    """
-    k = _key(key)
-    if _s3 is None:
-        with _memory_lock:
-            _memory[k] = data
+
+def _path(key: str, *, create: bool = False) -> Path | None:
+    match = _ARTIFACT.fullmatch(key)
+    if DEV_MOCK or not match:
+        return None
+    root = Path(os.getenv("POSCAR_DIR") or "/tmp/poscar-jarvis-poscars")
+    directory = root / match[1]
+    for folder in (root, directory):
+        if create:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = folder.lstat()
+        # Refuse symlinks or a public/unowned directory pre-created in /tmp.
+        # Never chmod an existing directory selected by the operator.
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise PermissionError
+    return directory / match[2]
+
+
+def _write_local(key: str, data: bytes) -> bool:
+    """Publish complete files atomically. Keep a memory copy if local disk fails."""
+    deadline = time.monotonic() + _LOCAL_BUDGET_S
+
+    def publish() -> bool:
+        path = _path(key, create=True)
+        if path is None:
+            return False
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, delete_on_close=False
+        ) as temp:
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
+            if time.monotonic() >= deadline:
+                return False
+            os.replace(temp.name, path)
         return True
-    budget = _STORAGE_TIMEOUT_S if timeout is None else timeout
-    ok, _err = _with_timeout(
-        lambda: _s3.put_object(Bucket=_bucket(), Key=k, Body=data),
-        "put",
-        budget,
+
+    if not DEV_MOCK:
+        ok, saved = _with_timeout(publish, "Builder write", _LOCAL_BUDGET_S, local=True)
+        if ok and saved:
+            return True
+    with _memory_lock:
+        _memory[_key(key)] = data
+    return DEV_MOCK
+
+
+def _read_disk(key: str) -> bytes | None:
+    try:
+        path = _path(key)
+        if path is not None:
+            info = path.lstat()
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o077
+            ):
+                return path.read_bytes()
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def get_local(key: str) -> bytes | None:
+    """Prefer fallback bytes when a previous write stalled on the same disk."""
+    with _memory_lock:
+        cached = _memory.get(_key(key))
+    if cached is not None or DEV_MOCK or not _ARTIFACT.fullmatch(key):
+        return cached
+    ok, value = _with_timeout(
+        lambda: _read_disk(key), "Builder read", _LOCAL_BUDGET_S, local=True
     )
-    if ok:
+    if not ok and (value is None or _exc_name(value) == "TimeoutError"):
+        raise StorageTimeout("Local Builder read timed out")
+    return value if ok else None
+
+
+def put_build(job_id: str, poscar: bytes, meta: bytes) -> str | None:
+    """Write both local files before one bounded backup attempt. Return any warning."""
+    key = f"poscars/{job_id}/POSCAR"
+    metadata = f"poscars/{job_id}/meta.json"
+    if not _ARTIFACT.fullmatch(key):
+        raise ValueError("Invalid Builder job ID")
+    on_disk = put(key, poscar, local_only=True)
+    meta_saved = put(metadata, meta, local_only=True)
+    if DEV_MOCK and _s3 is None:
+        return (
+            None
+            if on_disk and meta_saved
+            else "Failed to persist Builder files in memory."
+        )
+
+    location = (
+        "A local POSCAR copy was saved. It may be temporary."
+        if on_disk
+        else "Disk save unconfirmed. A copy is in this worker's memory. Download it now."
+    )
+    if _s3 is None:
+        return f"S3 backup unavailable. {location}"
+
+    budget = min(_STORAGE_TIMEOUT_S, _BACKUP_BUDGET_S)
+    deadline = time.monotonic() + budget
+    primary_done = threading.Event()
+
+    def backup() -> bool:
+        _s3.put_object(Bucket=_bucket(), Key=_key(key), Body=poscar)
+        primary_done.set()
+        if time.monotonic() >= deadline:
+            return False
+        _s3.put_object(Bucket=_bucket(), Key=_key(metadata), Body=meta)
         return True
-    # _with_timeout already logged the sanitized failure; keep the payload
-    # in memory so downloads still work from this process.
+
+    ok, backed_up = _with_timeout(backup, "Builder backup", budget)
+    if not ok or not backed_up:
+        if primary_done.is_set():
+            notice = "S3 saved the POSCAR. The optional filename metadata backup was not confirmed."
+            return notice if on_disk else f"{notice} {location}"
+        return f"S3 POSCAR backup was not confirmed. {location}"
+    if not on_disk:
+        return "S3 saved the POSCAR. The local disk copy was not confirmed."
+    if not meta_saved:
+        return "Local filename metadata was not confirmed. The POSCAR is available."
+    return None
+
+
+def put(
+    key: str, data: bytes, timeout: float | None = None, *, local_only: bool = False
+) -> bool:
+    """Write a key, retaining a local artifact even if S3 hangs or fails."""
+    artifact = bool(_ARTIFACT.fullmatch(key))
+    if artifact:
+        saved = _write_local(key, data)
+        if local_only or _s3 is None:
+            return saved
+    elif local_only:
+        raise ValueError("Only Builder artifacts support local-only writes")
+
+    k = _key(key)
+    if _s3 is not None:
+        budget = _STORAGE_TIMEOUT_S if timeout is None else timeout
+        ok, _ = _with_timeout(
+            lambda: _s3.put_object(Bucket=_bucket(), Key=k, Body=data),
+            "put",
+            budget,
+        )
+        if ok or artifact:
+            return ok
     with _memory_lock:
         _memory[k] = data
-    return False
+    return _s3 is None
 
 
-def get(key: str, timeout: float | None = None) -> bytes | None:
-    """Read a key: S3 within the timeout, then memory fallback.
-
-    Raises:
-        StorageTimeout: the S3 read did not finish within its wall-clock
-            budget (default ``_STORAGE_TIMEOUT_S``). The read was abandoned;
-            the caller should surface a 504, not a 404.
-
-    Returns the value, or None when the key is absent. An S3 error (including
-    the missing-key NoSuchKey error) is logged sanitized and the in-memory
-    store is consulted as a fallback, so a write that earlier degraded to
-    memory can still be read back.
-    """
+def get(
+    key: str, timeout: float | None = None, *, skip_local: bool = False
+) -> bytes | None:
+    """Check immutable Builder outputs locally unless the caller already tried."""
+    local_timeout = False
+    if not skip_local and _ARTIFACT.fullmatch(key):
+        try:
+            cached = get_local(key)
+            if cached is not None:
+                return cached
+        except StorageTimeout:
+            local_timeout = True
     k = _key(key)
     if _s3 is not None:
         budget = _STORAGE_TIMEOUT_S if timeout is None else timeout
@@ -188,18 +341,29 @@ def get(key: str, timeout: float | None = None) -> bytes | None:
         )
         if ok and value is not None:
             return value
-        if not ok and value is None:
-            # Thread still alive at the deadline: the wall-clock budget was
-            # exhausted and the read was abandoned.
+        if not ok and (
+            value is None
+            or _exc_name(value)
+            in {"ReadTimeoutError", "ConnectTimeoutError", "TimeoutError"}
+        ):
             raise StorageTimeout(f"storage get exceeded {budget}s budget")
-        # S3 error (including missing key): _with_timeout logged the
-        # sanitized exception type; fall through to the memory fallback.
     with _memory_lock:
-        return _memory.get(k)
+        cached = _memory.get(k)
+    if cached is None and local_timeout:
+        raise StorageTimeout("Local Builder read timed out")
+    return cached
 
 
 def delete(key: str, timeout: float | None = None) -> None:
     k = _key(key)
+    try:
+        path = _path(key)
+        if path is not None:
+            path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning("Local Builder delete failed: %s", _exc_name(exc))
     if _s3 is not None:
         budget = _STORAGE_TIMEOUT_S if timeout is None else timeout
         ok, _err = _with_timeout(

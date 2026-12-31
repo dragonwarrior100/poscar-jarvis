@@ -10,12 +10,13 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
 from app import campaign_structures as cs
 from app import gaudi, workflow_ai, workflows
 from app.main import app
 from app.workflow_ai import Plan, Series
-from fastapi.testclient import TestClient
-from pydantic import ValidationError
 
 client = TestClient(app)
 API = "/api/workflows"
@@ -232,7 +233,7 @@ def test_partial_and_validation() -> None:
 def test_clarify_and_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
     event = threading.Event()
 
-    def pause(*args: object) -> Plan:
+    def pause(*args: object, **kwargs: object) -> Plan:
         event.wait(5)
         return Plan(question="Which phase?")
 
@@ -329,8 +330,16 @@ def test_studio_http_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     job = "0123456789abcdef"
     posts = []
     updates = []
-    polls = iter([{'state': 'running', 'progress': {'stage': 'Relaxing', 'step': 0, 'max_force': 0.21}}, {'state': 'complete'}])
-    monkeypatch.setattr(gaudi.time, 'sleep', lambda _: None)
+    polls = iter(
+        [
+            {
+                "state": "running",
+                "progress": {"stage": "Relaxing", "step": 0, "max_force": 0.21},
+            },
+            {"state": "complete"},
+        ]
+    )
+    monkeypatch.setattr(gaudi.time, "sleep", lambda _: None)
 
     def service(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/":
@@ -418,6 +427,7 @@ def test_clarification_keeps_parent_and_inputs(monkeypatch: pytest.MonkeyPatch) 
         names: list[str],
         history: str,
         mock: bool,
+        **kwargs: object,
     ) -> Plan:
         assert mock and names == ["silicon"] and previous.series[0].upload == 0
         if text == "how many":
@@ -512,3 +522,84 @@ def test_restage_updates_decks_without_touching_studio(
     assert (
         client.post(API, json={"text": "invalid", "restage": True}).status_code == 409
     )
+
+
+FCC = (
+    "build a 2x2x2 nickel fcc alloy with all combinations of FeNiZnCr combinations "
+    "meaning all compositions and then 3 arrangements per composition"
+)
+
+
+def test_alloy_full_grid_disjoint_pages_and_exact_counts() -> None:
+    from app import alloy_sweep
+
+    plan, context = alloy_sweep.resolve(FCC, {})
+    assert plan.question and "19,635" in plan.question and "77" in plan.question
+    assert "25% steps" in context["choices"]
+    seen = set()
+    for page in range(1, 78):
+        plan, context = alloy_sweep.resolve(f"Full batch {page}", context)
+        spec = plan.series[0]
+        assert spec.count() == 255
+        for mix in spec.compositions:
+            row = tuple(mix.get(el, 0) * 32 for el in ("Fe", "Ni", "Zn", "Cr"))
+            assert sum(row) == 32 and all(n == int(n) for n in row)
+            assert row not in seen
+            seen.add(row)
+    assert len(seen) == 6545 and not context["choices"]
+    for entry in ("Full batch 78", "Full batch 0", "20% steps", "0% steps"):
+        assert alloy_sweep.resolve(entry, context)[0].question
+    assert alloy_sweep.resolve(FCC + " but use only surface sites", {}) is None
+    assert alloy_sweep.resolve("25% steps", {}) is None
+
+
+def test_alloy_choice_and_history_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_model(*args: object, **kwargs: object) -> None:
+        raise AssertionError("unexpected call")
+
+    monkeypatch.setattr(workflow_ai, "plan", no_model)
+    monkeypatch.setattr(gaudi, "run", no_model)
+    parent = wait(launch({"text": FCC, "seed": 1099271310, "research": False}))
+    assert parent["status"] == "clarify" and parent["total"] == 0
+    path = launch({"text": "25% steps", "parent_id": parent["id"], "research": False})
+    final = wait(path)
+    assert final["status"] == "complete"
+    assert final["seed"] == parent["seed"]
+    assert final["cache_bundle"] and final["total"] == 105 and final["staged"] == 97
+    assert all(c["nsites"] == 32 for c in final["cases"] if c["status"] == "ready")
+    assert client.get(path + "/history?offset=256").status_code == 422
+    assert client.get(path + "/history?offset=-1").status_code == 422
+    first = client.get(path + "/history").json()
+    assert set(first) == {"c0001", "c0004", "c0005", "c0006", "c0007", "c0008"}
+    assert first["c0001"]["build"]["formula"] == "Cr"
+    assert not any("Ni" in warning for warning in first["c0001"]["build"]["warnings"])
+    assert first["c0001"] == client.get(path + "/cases/c0001").json()
+    assert "c0009" in client.get(path + "/history?offset=8").json()
+
+
+def test_history_no_submit_scripts() -> None:
+    resp = client.post(API, json=UPLOAD).json()
+    assert not resp["initial"]["cache_bundle"]
+    assert "profiles" not in resp["initial"] and "inputs" not in resp["initial"]
+    path = API + "/" + resp["id"]
+    assert wait(path)["status"] == "complete"
+    item = client.get(path + "/history").json()["c0001"]
+    assert item["vasp"]["profile"] == "small"
+    assert "script" not in item["vasp"] and "srun" not in json.dumps(item)
+
+
+def test_planning_wall_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    released = threading.Event()
+
+    def slow(*args: object, abandoned: threading.Event) -> Plan:
+        if abandoned.wait(4):
+            released.set()
+        return Plan(question="Late reply")
+
+    monkeypatch.setattr(workflow_ai, "plan", slow)
+    monkeypatch.setattr(workflows, "PLAN_TIMEOUT", 0.15)
+    path = launch({"text": "arbitrary request"})
+    result = wait(path)
+    assert result["status"] == "failed" and not result["gaudi_id"]
+    assert "did not return" in result["notes"][-1]
+    assert released.wait(1)

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import threading
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -21,7 +22,7 @@ Positive = Annotated[int, Field(ge=1, le=50)]
 
 
 def ask_json(system: str, payload: dict, *, role: str = "planner") -> dict:
-    """Use the existing Voyager client, including transport backoff and JSON fallback."""
+    """Bound the planner request and keep JSON-format fallback on Voyager."""
     if os.getenv("DEV_MOCK") == "1":
         raise llm.LLMError("Live AI disabled in mock mode")
     raw = llm._chat_completion(
@@ -33,6 +34,11 @@ def ask_json(system: str, payload: dict, *, role: str = "planner") -> dict:
         temperature=0.1,
         want_json=True,
         model=PLANNER if role == "planner" else RESEARCH,
+        **(
+            {"timeout_s": 60.0, "allow_transport_retries": False}
+            if role == "planner"
+            else {}
+        ),
     )
     data = llm._extract_json(raw)
     if not isinstance(data, dict):
@@ -242,6 +248,8 @@ def plan(
     names: list[str],
     prior_text: str | None,
     mock: bool,
+    *,
+    abandoned: threading.Event | None = None,
 ) -> Plan:
     if previous and previous.series and text.strip().lower() == "repeat plan":
         return previous
@@ -280,6 +288,8 @@ def plan(
         "prior_request": prior_text,
     }
     for attempt in range(3):
+        if abandoned and abandoned.is_set():
+            raise TimeoutError("Planning was cancelled")
         try:
             parsed = ask_json(RULES, payload)
             result = Plan.model_validate(parsed)

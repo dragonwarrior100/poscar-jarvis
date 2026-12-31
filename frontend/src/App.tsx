@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BUILD_STAGES,
   build,
-  download,
   generateStream,
   interpret,
   refine,
@@ -17,6 +16,7 @@ import VoiceSettings from './components/VoiceSettings';
 import Viewer3D from './components/Viewer3D';
 import useSpeech from './hooks/useSpeech';
 import useVoice from './hooks/useVoice';
+import { readHistory, removeHistory, writeHistory } from './historyDb';
 import { useWorkflow } from './workflow';
 import { WorkflowBar, WorkflowInspector, WorkflowSidebar, WorkflowStart } from './components/Workflow';
 
@@ -41,10 +41,75 @@ interface TranscriptLine {
 /** History entry that also keeps the full build for one-click reload. */
 interface SessionEntry extends HistoryEntry {
   result: BuildResult;
-  /** Intent that produced this build; null when the parallel interpret call failed. */
+  /** Intent that produced this build. Older servers may omit it. */
   intent: Intent | null;
   /** BuildResult.seed — reused when the user refines from this build. */
   seed: number | null;
+}
+
+function prependBuild(entry: SessionEntry, entries: SessionEntry[]) {
+  return [entry, ...entries.filter(e => e.jobId !== entry.jobId)].slice(0, MAX_HISTORY);
+}
+
+/** Persist only explicit additions and clears. Hydration and selection never
+ * write stale snapshots back to IndexedDB, including during StrictMode mounts. */
+function useBuilderHistory() {
+  const [history, setHistory] = useState<SessionEntry[]>([]);
+  const [status, setStatus] = useState<'loading' | 'saving' | 'saved' | 'memory' | 'clearFailed'>('loading');
+  const generation = useRef(0);
+  const queue = useRef(Promise.resolve());
+  const memoryOnly = useRef(false);
+
+  // undefined loads, null clears, a new entry adds one completed version.
+  const update = useCallback((entry?: SessionEntry | null) => {
+    const revision = ++generation.current;
+    if (entry !== undefined) {
+      setHistory(prev => entry ? prependBuild(entry, prev) : []);
+      setStatus('saving');
+    }
+    async function commit() {
+      if (entry === null) {
+        await removeHistory('builder');
+        return [];
+      }
+      // Read under the lock so a different tab's clear cannot be undone by
+      // saving this tab's older list. Only the new build is carried forward.
+      const stored = await readHistory<SessionEntry[]>('builder', 'entries');
+      const saved = Array.isArray(stored) ? stored.slice(0, MAX_HISTORY) : [];
+      if (!entry) return saved;
+      const next = prependBuild(entry, saved);
+      await writeHistory('builder', 'entries', next);
+      return next;
+    }
+    queue.current = queue.current.then(async () => {
+      if (memoryOnly.current && entry !== null) {
+        if (revision === generation.current) setStatus('memory');
+        return;
+      }
+      try {
+        const saved = navigator.locks
+          ? await navigator.locks.request('poscar-jarvis:builder', commit)
+          : await commit();
+        memoryOnly.current = false;
+        if (revision === generation.current) {
+          setHistory(saved);
+          setStatus('saved');
+        }
+      } catch {
+        // Keep all new builds available in memory, even if storage is denied
+        // or full. Do not replace them with an older list on the next save.
+        memoryOnly.current = true;
+        if (revision === generation.current) setStatus(entry === null ? 'clearFailed' : 'memory');
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    update();
+    return () => { generation.current++; };
+  }, [update]);
+
+  return {history, status, update};
 }
 
 /** Opaque per-chat id; groups history entries and ties refinements to a session. */
@@ -267,7 +332,7 @@ function App() {
   const [clarifying, setClarifying] = useState<string | null>(null);
   const [builderText, setText] = useState('');
   const text = workflowMode ? workflowText : builderText;
-  const [history, setHistory] = useState<SessionEntry[]>([]);
+  const {history, status: historyStatus, update: updateHistory} = useBuilderHistory();
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [assumptions, setAssumptions] = useState<string[]>([]);
   const [rawOpen, setRawOpen] = useState(false);
@@ -295,7 +360,6 @@ function App() {
   const abortRef = useRef<AbortController | null>(null);
 
   // --- Transient UI state --------------------------------------------------
-  const [downloading, setDownloading] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<number | null>(null);
   const clarifyingTimer = useRef<number | null>(null);
@@ -348,11 +412,23 @@ function App() {
     }
   });
   const result = workflowMode ? wf.detail?.build ?? null : single;
+  const readOnly = workflowMode && (wf.archived || wf.missing);
   const canRepeat = !!wf.run?.plan?.series?.length && !wf.run.question;
   const hideViewer = workflowMode && !result;
   useEffect(() => {
     setCopied(false);
   }, [result?.job_id]);
+
+  useEffect(() => {
+    if (!readOnly) return;
+    if (listening) stop();
+    // useVoice also listens for push-to-talk globally.
+    const blockVoice = (event: KeyboardEvent) => {
+      if (event.code === 'Space') event.stopPropagation();
+    };
+    window.addEventListener('keydown', blockVoice, true);
+    return () => window.removeEventListener('keydown', blockVoice, true);
+  }, [readOnly, listening, stop]);
 
   function focusCommand() {
     inputRef.current?.focus();
@@ -371,6 +447,13 @@ function App() {
     resetTransient();
     setWorkflowText('');
     wf.open(id);
+  }
+
+  function restoreSavedRequest() {
+    resetTransient();
+    setWorkflowText(wf.run?.alloy_request ?? wf.run?.text ?? '');
+    wf.restore();
+    requestAnimationFrame(focusCommand);
   }
 
   // --- Chat transcript --------------------------------------------------------
@@ -419,27 +502,22 @@ function App() {
       setResult(built);
       setAssumptions(built.assumptions);
       setSelectedJobId(built.job_id);
-      setHistory((prev) =>
-        [
-          {
-            jobId: built.job_id,
-            chatId: cid,
-            formula: built.formula,
-            request,
-            nsites: built.nsites,
-            createdAt: Date.now(),
-            result: built,
-            intent,
-            seed: built.seed,
-          },
-          ...prev,
-        ].slice(0, MAX_HISTORY),
-      );
+      updateHistory({
+        jobId: built.job_id,
+        chatId: cid,
+        formula: built.formula,
+        request,
+        nsites: built.nsites,
+        createdAt: Date.now(),
+        result: built,
+        intent,
+        seed: built.seed,
+      });
       pushTranscript('jarvis', built.narration);
       setText('');
       speak(built.narration);
     },
-    [chatId, pushTranscript, speak, versionIndex, versions],
+    [chatId, pushTranscript, speak, updateHistory, versionIndex, versions],
   );
 
   /** CANCEL (Task 8): abort the in-flight request; the HUD closes via the
@@ -601,6 +679,7 @@ function App() {
   );
   const runCommand = (value: string) => {
     if (!workflowMode) return submit(value);
+    if (readOnly) return;
     if (inputRef.current?.form?.reportValidity() === false) return;
     const request = value.trim() || (wf.inputs.length ? 'use uploads' : canRepeat ? 'repeat plan' : '');
     void wf.submit(request, () => {
@@ -646,10 +725,10 @@ function App() {
   );
 
   const clearHistory = useCallback(() => {
-    setHistory([]);
+    updateHistory(null);
     // Keep the currently displayed build, just deselect the list.
     setSelectedJobId(null);
-  }, []);
+  }, [updateHistory]);
 
   // --- Chat session controls (Task 6) ------------------------------------------
   /** NEW CHAT: drop the session (intent, versions, transcript); keep history. */
@@ -686,7 +765,7 @@ function App() {
       setError(null);
       setClarifying(null);
     },
-    [history, versions],
+    [versions],
   );
 
   const undo = useCallback(() => {
@@ -694,13 +773,11 @@ function App() {
   }, [loadVersion, versionIndex]);
 
   // --- Top-right actions ------------------------------------------------------
-  const handleDownload = async () => {
-    if (!result || downloading) return;
-    setDownloading(true);
+  const handleDownload = () => {
+    if (!result) return;
     try {
-      const blob = workflowMode
-        ? new Blob([result.poscar], {type:'text/plain;charset=utf-8'})
-        : await download(result.job_id);
+      // The displayed POSCAR is authoritative even if the server cache expired.
+      const blob = new Blob([result.poscar], {type: 'text/plain;charset=utf-8'});
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -708,11 +785,9 @@ function App() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDownloading(false);
     }
   };
 
@@ -740,7 +815,9 @@ function App() {
 
   // --- Derived ------------------------------------------------------------------
   const ringScale = 1 + Math.max(0, Math.min(1, level)) * 0.9;
-  const status = workflowMode ? (wf.sendingLabel || wf.run?.status || 'Idle') : loading
+  const status = workflowMode
+    ? wf.missing ? 'Unavailable' : wf.archived ? 'Saved' : wf.sendingLabel || wf.run?.status || 'Idle'
+    : loading
     ? buildStage
       ? `BUILDING · ${stageLabel(buildStage).toUpperCase()}`
       : 'BUILDING…'
@@ -775,7 +852,7 @@ function App() {
           <button
             type="button"
             onClick={() => workflowMode ? openWorkflow('') : startNewChat()}
-            disabled={workflowMode ? !wf.id || wf.pending : !chatId && versions.length === 0 && transcript.length === 0}
+            disabled={workflowMode ? !wf.id || (wf.pending && !readOnly) : !chatId && versions.length === 0 && transcript.length === 0}
             title={workflowMode ? 'Start a fresh workflow' : 'Start a new chat — keeps the build history'}
             className="flex shrink-0 items-center gap-1.5 rounded border border-cyan-400/60 bg-cyan-400/10 px-3 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.2em] text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.18)] transition-colors hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:border-neutral-700 disabled:bg-neutral-900/60 disabled:text-neutral-500 disabled:shadow-none"
           >
@@ -790,7 +867,7 @@ function App() {
             <span
               aria-hidden="true"
               className={`h-2 w-2 shrink-0 rounded-full ${
-                loading || (workflowMode && wf.locked)
+                loading || (workflowMode && !readOnly && wf.locked)
                   ? 'animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]'
                   : result
                     ? 'bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]'
@@ -813,6 +890,7 @@ function App() {
         <div className="order-2 h-44 shrink-0 border-b border-neutral-800 lg:order-1 lg:h-auto lg:w-64 lg:min-h-0 lg:border-b-0 lg:border-r">
           <HistoryPanel
             entries={history}
+            storage={historyStatus}
             selectedJobId={selectedJobId}
             onSelect={selectHistory}
             onClear={clearHistory}
@@ -831,14 +909,23 @@ function App() {
               <div className="absolute inset-0 flex items-center justify-center px-6">
                 <div className="max-w-md space-y-3 text-center">
                   <div className="font-mono text-xs uppercase tracking-widest text-cyan-300">
-                    {wf.current?.formula ?? wf.run?.stage ?? (wf.connection ? 'Connection lost' : 'Loading workflow…')}
+                    {wf.missing ? 'Run unavailable' : wf.current?.formula ?? wf.run?.stage ??
+                      (wf.connection ? 'Connection lost' : 'Loading workflow…')}
                   </div>
                   <p className="max-h-48 overflow-auto whitespace-pre-wrap break-words text-sm leading-relaxed text-neutral-300">
-                    {wf.run?.question || (wf.previewError || wf.connection ? 'Retry the connection below.'
-                      : wf.current ? 'Loading structure…' : wf.running || wf.pending
-                      ? 'Previews appear as soon as the first case passes validation.'
-                      : 'Check the run notes and revise the request below.')}
+                    {wf.missing ? 'Only the run ID remains. Check Gaudi Studio for an existing job before starting again.'
+                      : wf.previewError || wf.connection || wf.run?.question ||
+                        (wf.archived && !wf.current ? 'This saved run has no structure preview.'
+                        : wf.current ? 'Loading structure…' : wf.running || wf.pending
+                        ? 'Previews appear as soon as the first case passes validation.'
+                        : 'Check the run notes and revise the request below.')}
                   </p>
+                  {wf.missing && (
+                    <button type="button" className="rounded border border-neutral-700 px-3 py-2 text-xs text-neutral-300 hover:border-cyan-400"
+                      onClick={() => { resetTransient(); setWorkflowText(''); wf.forget(); }}>
+                      Forget this run
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -855,12 +942,12 @@ function App() {
             <div className={`absolute right-3 top-12 z-10 ${hideViewer ? 'hidden' : 'flex'} flex-col items-end gap-2 sm:top-3 lg:top-12 xl:top-3`}>
               <button
                 type="button"
-                onClick={() => void handleDownload()}
-                disabled={!result || downloading}
+                onClick={handleDownload}
+                disabled={!result}
                 className="flex items-center gap-2 rounded border border-cyan-400/60 bg-cyan-400/10 px-4 py-2 font-mono text-xs font-semibold uppercase tracking-widest text-cyan-200 shadow-[0_0_20px_rgba(34,211,238,0.18)] transition-colors hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:border-neutral-700 disabled:bg-neutral-900/60 disabled:text-neutral-500 disabled:shadow-none"
               >
                 <DownloadIcon className="h-4 w-4" />
-                {downloading ? 'Fetching…' : 'Download POSCAR'}
+                Download POSCAR
               </button>
               <div className="flex gap-2">
                 <button
@@ -890,7 +977,7 @@ function App() {
             </>}
           </div>
 
-          {workflowMode && <WorkflowBar w={wf}/>}
+          {workflowMode && <WorkflowBar w={wf} fill={choice => { setWorkflowText(choice); focusCommand(); }}/>}
 
           {/* Banners: clarifying question + error, terminal-style */}
           {(clarifying || error) && (
@@ -1031,11 +1118,11 @@ function App() {
               <input
                 ref={inputRef}
                 type="text"
-                value={listening ? interim || text : text}
+                value={readOnly ? wf.run?.text ?? '' : listening ? interim || text : text}
                 onChange={(e) => (workflowMode ? setWorkflowText : setText)(e.target.value)}
-                readOnly={listening}
+                readOnly={listening || readOnly}
                 placeholder={
-                  listening
+                  readOnly ? 'Run unavailable' : listening
                     ? 'Listening…'
                     : workflowMode
                       ? wf.inputs.length ? 'Run uploads or describe changes…'
@@ -1054,7 +1141,14 @@ function App() {
                     : 'border-neutral-700 text-neutral-100 focus:border-cyan-400/70 focus:shadow-[0_0_14px_rgba(34,211,238,0.15)]'
                 }`}
               />
-              {workflowMode && wf.running ? (
+              {readOnly ? (
+                wf.archived && !wf.missing && (
+                  <button key="restore-request" type="button" onClick={e => { e.preventDefault(); restoreSavedRequest(); }}
+                    className="shrink-0 rounded-full border border-cyan-400/60 bg-cyan-400/10 px-4 py-2.5 font-mono text-xs font-semibold uppercase tracking-widest text-cyan-200 hover:bg-cyan-400/20">
+                    Use request
+                  </button>
+                )
+              ) : workflowMode && wf.running ? (
                 <button type="button" disabled={wf.pending} onClick={() => void wf.cancel()}
                   className="rounded-full border border-amber-400/60 bg-amber-400/10 px-4 py-2.5 font-mono text-xs uppercase text-amber-200">
                   Cancel
@@ -1105,7 +1199,7 @@ function App() {
                 onPitchChange={setSpeechPitch}
                 onTest={() => speak('Voice check. Structure ready.')}
               />
-              {supported && (
+              {supported && !readOnly && (
                 <button
                   type="button"
                   onClick={toggle}
@@ -1136,7 +1230,10 @@ function App() {
               )}
             </form>
             <p className="mt-2 px-1 font-mono text-[11px] leading-relaxed text-neutral-600">
-              {supported ? (
+              {readOnly ? (
+                wf.missing ? 'Choose another run or start a new one.' :
+                  'Saved copy · Use request opens a new draft with the prompt and seed. Reattach any input files.'
+              ) : supported ? (
                 <>
                   hold <span className="text-neutral-400">SPACE</span> or click the mic — it
                   submits after 1.2 s of silence · press{' '}

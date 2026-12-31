@@ -393,9 +393,15 @@ class Factory:
                 coords=spec.intent.output.coords if spec.intent else "direct",
             )
         validate.assert_round_trip(s, poscar)
+        # Element-dependent validation belongs to the final composition.
+        # Preserve builder notes, but replace obsolete parent check messages.
+        inherited = parent.warnings
+        if item.fractions or item.guest:
+            old_checks = {check.message for check in parent.checks}
+            inherited = [note for note in inherited if note not in old_checks]
         warnings = list(
             dict.fromkeys(
-                parent.warnings
+                inherited
                 + [c["message"] for c in checks if c["severity"] == "warning"]
             )
         )

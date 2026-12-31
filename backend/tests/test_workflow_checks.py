@@ -6,10 +6,11 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+
 from app import workflow_checks as wc
 from app.main import app
 from app.storage import diagnostics as original_diagnostics
-from fastapi.testclient import TestClient
 
 client = TestClient(app, headers={"X-Jarvis-Check": "1"})
 API = "/api/workflows/checks"
@@ -147,6 +148,23 @@ def test_bad_service_data_and_cache_fallback(monkeypatch: pytest.MonkeyPatch) ->
     assert "HTTP 429" in response.text
     assert response.text.count("HTTP 401") == 3
     assert sum(row["status"] == "error" for row in response.json()["checks"]) == 8
+
+
+@pytest.mark.parametrize(
+    ("kind", "detail"),
+    [
+        ("ReadTimeoutError", "network"),
+        ("ClientError", "permissions"),
+        (SECRET, "backup"),
+    ],
+)
+def test_workspace_failure_guidance(
+    monkeypatch: pytest.MonkeyPatch, kind: str, detail: str
+) -> None:
+    monkeypatch.setattr(wc.storage, "diagnostics", lambda: {"ok": False, "error": kind})
+    result = wc._probe("S3", wc._s3)
+    assert result["status"] == "error" and detail in result["detail"]
+    assert "Download POSCAR" in result["detail"] and SECRET not in str(result)
 
 
 def test_deadline(monkeypatch: pytest.MonkeyPatch) -> None:

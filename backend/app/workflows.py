@@ -13,6 +13,7 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -23,8 +24,8 @@ from pydantic import ConfigDict, Field, StringConstraints, model_validator
 from pymatgen.io.cif import CifWriter
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
+from app import alloy_sweep, gaudi, literature, llm, vasp_prep, workflow_ai
 from app import campaign_structures as structures
-from app import gaudi, literature, vasp_prep, workflow_ai
 from app.intent import Intent
 from app.workflow_ai import LIMIT, Plan, Strict
 
@@ -33,6 +34,8 @@ log = logging.getLogger(__name__)
 ROOT = Path(os.getenv("WORKFLOW_DIR", "/tmp/poscar-jarvis-workflows"))
 RUNS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="campaign")
 SLOTS = threading.BoundedSemaphore(8)
+PLANNING = ThreadPoolExecutor(max_workers=1, thread_name_prefix="planner")
+PLAN_TIMEOUT = 90.0
 RESEARCH = ThreadPoolExecutor(max_workers=1, thread_name_prefix="literature")
 ID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 CASE = Annotated[str, StringConstraints(pattern=r"^c[0-9]{4}$")]
@@ -122,6 +125,10 @@ def _message(exc: Exception) -> str:
         exc, json.JSONDecodeError
     ):
         return str(exc)[:450]
+    if isinstance(exc, llm.LLMError):
+        if str(exc).startswith("voyager timed out"):
+            return "The model timed out. Try a smaller request, use the FCC grid option or upload POSCARs."
+        return "No usable model reply. Check the connection tests for the configured models."
     # Do not return raw transport errors, URLs, script bodies or service responses.
     return f"{type(exc).__name__}. Check configured services and input files."
 
@@ -294,6 +301,49 @@ class Campaign:
         self.details[cid] = detail
         _save(self.folder / (cid + ".json"), detail)
 
+    def make_plan(
+        self, parent: dict, prior: Plan | None, prior_text: str | None
+    ) -> Plan:
+        req = self.req
+        if not req.base and not req.inputs:
+            result = alloy_sweep.resolve(req.text, parent)
+            if result:
+                plan, context = result
+                self.state.update(context)
+                return plan
+        start = time.monotonic()
+        abandoned = threading.Event()
+        future = PLANNING.submit(
+            workflow_ai.plan,
+            req.text,
+            req.base,
+            prior,
+            [u.name for u in req.inputs],
+            prior_text,
+            self.state["mock"],
+            abandoned=abandoned,
+        )
+        try:
+            while not future.done():
+                self.stop()
+                elapsed = time.monotonic() - start
+                if elapsed >= PLAN_TIMEOUT:
+                    raise TimeoutError(
+                        "The planner did not return a plan in time. No Gaudi job was started. "
+                        "Try a smaller explicit composition grid or upload POSCARs."
+                    )
+                self.checkpoint(
+                    stage=f"Planning the sweep · {int(elapsed)} s · waiting for a plan"
+                )
+                try:
+                    future.result(timeout=min(2, PLAN_TIMEOUT - elapsed))
+                except TimeoutError:
+                    continue
+            return future.result()
+        finally:
+            abandoned.set()
+            future.cancel()
+
     def build(self, plan: Plan) -> None:
         req = self.req
         candidates = list(structures.expand(plan, self.state["seed"]))
@@ -304,9 +354,16 @@ class Campaign:
         for i, (row, item) in enumerate(zip(rows, candidates), 1):
             self.stop()
             try:
-                case = factory.build(item)
-                # Ignore the POSCAR comment when checking for identical repeats.
-                signature = (case["family"], case["poscar"].partition("\n")[2])
+                # For small minority populations two seeds can pick exactly the
+                # same sites. Try alternative seeds within this composition only.
+                retry_mix = self.state.get("alloy_request") and len(item.fractions) > 1
+                for attempt in range(8 if retry_mix else 1):
+                    self.stop()
+                    seed = (item.seed + attempt * LIMIT) % 2**32
+                    case = factory.build(replace(item, seed=seed))
+                    signature = (case["family"], case["poscar"].partition("\n")[2])
+                    if signature not in seen:
+                        break
                 if signature in seen and plan.series[item.series].upload is None:
                     row.update(
                         status="duplicate", selection="same input as " + seen[signature]
@@ -325,6 +382,8 @@ class Campaign:
                     row.update(
                         status="built", formula=case["formula"], nsites=case["nsites"]
                     )
+            except Cancelled:
+                raise
             except Exception as exc:  # noqa: BLE001 - keep per-candidate build errors isolated
                 self.partial = True
                 row.update(status="error", error=_message(exc))
@@ -392,17 +451,13 @@ class Campaign:
         if prior:
             self.state["last_plan"] = context
         imported = (self.folder / "import.zip").exists()
-        if imported or req.restage:
+        if imported or req.restage or (prior and req.text.lower() == "repeat plan"):
             plan = prior
+            for key in ("alloy_request", "choices"):
+                if key in parent:
+                    self.state[key] = parent[key]
         else:
-            plan = workflow_ai.plan(
-                req.text,
-                req.base,
-                prior,
-                [u.name for u in req.inputs],
-                prior_text,
-                self.state["mock"],
-            )
+            plan = self.make_plan(parent, prior, prior_text)
         self.stop()
         if plan.question:
             self.state["conversation"] = "\n".join(
@@ -613,6 +668,7 @@ def _start(req: Request, blob: bytes | None = None) -> dict:
             gaudi_id=None,
             plan=None,
             mock=_mock(),
+            cache_bundle=not req.profiles,
             planner=workflow_ai.PLANNER,
             research_model=workflow_ai.RESEARCH,
             embedding=os.getenv("WORKFLOW_EMBEDDING", "qwen3-embedding-8b"),
@@ -628,11 +684,12 @@ def _start(req: Request, blob: bytes | None = None) -> dict:
         worker.lock.acquire()
         try:
             worker.checkpoint()
+            initial = dict(state)
             RUNS.submit(worker.execute)
         except Exception:
             worker.lock.release()
             raise
-        return {"id": uid}
+        return {"id": uid, "initial": initial}
     except Exception:
         SLOTS.release()
         raise
@@ -741,6 +798,19 @@ def case_detail(uid: ID, cid: CASE) -> dict:
         "original": case["original"],
         "vasp": v,
         "mlip": case.get("mlip"),
+    }
+
+
+@router.get("/{uid}/history")
+def history(uid: ID, offset: Annotated[int, Field(ge=0, lt=LIMIT)] = 0) -> dict:
+    """Read a small page of final previews. case_detail excludes submit scripts."""
+    state = status(uid)
+    if state["status"] in ACTIVE:
+        raise HTTPException(409, "Previews are still changing")
+    return {
+        row["id"]: case_detail(uid, row["id"])
+        for row in state["cases"][offset : offset + 8]
+        if row.get("formula")
     }
 
 
