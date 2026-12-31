@@ -1,0 +1,106 @@
+# Materials workflows
+
+**Builder** still handles one structure, with voice commands, history, Undo, the 3D viewer and POSCAR tools. Open **Workflow** to work with one or many cases. This is a private, single-user application. Keep both the web app and Studio behind a private connection. Anyone with access to the app and a run ID can read its files.
+
+## Try a batch without credentials
+
+In the repository root, use Python 3.12 and Node 20 or later. For a quick local preview with Docker, run the following.
+
+```bash
+docker build -t poscar-jarvis:workflow .
+docker run --rm -e DEV_MOCK=1 -p 127.0.0.1:8000:8000 poscar-jarvis:workflow
+```
+
+Open [localhost:8000](http://localhost:8000). The [development instructions](README.md#running-locally-development) also work without Docker.
+
+1. Select **Workflow → Use example → Run**. The offline fixture builds a 4×4×3 Ni(111) slab with one fixed bottom layer, five Cu fractions, and two seeds each.
+2. Inspect the rows. Both pure endpoints have identical repeats, leaving eight distinct inputs out of ten requests. Select a mixed composition, then inspect **Analysis**, **VASP** and the original POSCAR.
+3. Type **use 3 orderings**. The new revision requests 15 cases and prepares 11 distinct inputs. Use **Previous revision** to branch from an earlier result. Empty-command **Rerun** uses the stored plan and current settings, skipping the planner. It can launch a new Studio job.
+4. Download **Export ZIP**. Mock mode has no live AI, paper retrieval, Materials Project or HPU calls. It also accepts uploaded VASP 5/6 POSCARs unchanged and can verify Studio results supplied manually. Arbitrary English edits require Voyager.
+
+## Live setup on Voyager
+
+The supplied [manifest](k8s/deployment.yaml) expects one application replica and two web workers sharing the same local workspace. It uses the existing `materials-project-keys` and `s3-workspace` Secrets. Keep the service private and use a port-forward. Avoid putting secrets in prompts, filenames, scripts or the browser.
+
+| Configuration | Purpose |
+| --- | --- |
+| `ASU_API_KEY`, `VOYAGER_BASE_URL` | Server-side Voyager credentials and OpenAI-compatible base URL. |
+| `VOYAGER_MODEL` | Existing Builder model, currently `glm-5-3`. |
+| `WORKFLOW_PLANNER` | `kimi-k3-1-pro` proposes a typed plan for each revision. |
+| `WORKFLOW_RESEARCH` | `deepseek-v4-1-flash` summarizes retrieved evidence. |
+| `WORKFLOW_EMBEDDING` | `qwen3-embedding-8b` reranks papers. Use `off` for lexical ranking. |
+| `MP_API_KEY`, S3 configuration | Existing Materials Project lookup and single-build storage. |
+| `OPENALEX_API_KEY` | Optional Secret entry for available open methods text. Check the account quota before enabling. |
+| `GAUDI_STUDIO_URL` | Private service root, default in the manifest is `http://gaudi-studio-web:8888`. Set to an empty string for manual Studio transfer. |
+| `GAUDI_TIMEOUT_SECONDS` | Maximum automated HPU wait and polling window, default 21600. |
+| `WORKFLOW_DIR` | Private writable directory, default `/tmp/poscar-jarvis-workflows`. |
+
+Model choices are configurable starting points. Test them on the target account. Missing or incompatible services surface in run notes. The existing diagnostics page checks the core services. It does not validate all workflow models or Studio.
+
+The following commands target the existing deployment **after** an approved merge and successful image build on main. Check the cluster context and namespace first. For an isolated preview, use the local container above. The repository's existing image workflow publishes production tags.
+
+```bash
+kubectl config current-context
+kubectl get service gaudi-studio-web
+kubectl apply -f k8s/deployment.yaml
+kubectl rollout restart deployment/poscar-jarvis
+kubectl rollout status deployment/poscar-jarvis
+kubectl port-forward service/poscar-jarvis 8000:80
+```
+
+Leave `DEV_MOCK` unset for live operation. Start with a small known parent and **Skip**, inspect the generated inputs, then test one Studio case. Setting a Studio URL enables **Screen** by default when opening Workflow. Running it dispatches real HPU work. The app never calls Slurm itself.
+
+**Storage and privacy.** Requests, attached scripts, revisions, structures, evidence and exports are stored locally in private run directories. The default filesystem is ephemeral and has no automatic expiry. Download important archives before restarting or replacing the pod. For history across restarts, mount a private writable volume supporting file locks at `WORKFLOW_DIR`. Monitor space and remove expired, inactive revision trees by retention policy. Clearing browser history only removes local references. Saving script profiles in browser storage is opt-in. Queue limits are per web worker. If a worker dies, the next status read marks the job interrupted. Check Studio before relaunching.
+
+## Working in English
+
+Start with a prompt, select the current Builder intent as a parent, or add POSCARs individually or as a folder. The current intent is rebuilt with its seed unless overridden. Upload the precise POSCAR if you need an exact historical file. The planner can see the prompt, prior plan, current intent and upload names. Geometry is constructed in Python. The planner receives neither submit scripts nor uploaded coordinates.
+
+**Catalyst screen**
+
+> Build a 4×4×3 Ni(111) slab with 20 Å total vacuum. Fix the bottom layer. Replace 0, 25, 50, 75 and 100 percent of the top Ni plane with Cu. Generate three random orderings per composition. For each ordering include a clean reference and C-bound CO on top site zero at 1.9 Å.
+
+**Follow-up**
+
+> Keep the same cell and bottom layer. Only repeat 25 and 50 percent Cu. Add a bridge CO alternative at 1.8 Å. Preserve each adsorption-site type as a separate screening family.
+
+**Other requests**
+
+- Build a 3×3×1 supercell of anatase TiO2 from Materials Project with one oxygen vacancy. Make four vacancy realizations.
+- Stack monolayer MoS2 and WS2 with at most 3 percent in-plane strain, a 3.2 Å gap and 20 Å total vacuum.
+- In these uploaded structures, replace half the Mo with W and generate six orderings per parent.
+
+Inspect the plan and case assumptions in the export. A difficult request may require clarification, an explicit polymorph or a prebuilt parent. Generated slabs retain the host lattice across compositions. Surface plane selection groups host sites within 0.4 Å along +z. Explicit indices are zero-based before POSCAR species grouping. Adsorbates are separate alternatives with a specified anchor and initial height. Molecular orientation and metastability require physical review. The same ordering seed is used for each clean/adsorbed pair. Repeated random draws are not symmetry enumeration or an SQS. Identical generated inputs within a family are skipped. Uploaded duplicates are retained for archive reconciliation.
+
+Limits are 256 requested candidates, 2,000 sites per case and 32 MiB of uploaded POSCAR text per run. Fractions must correspond to integer counts. A 25% substitution on ten sites is rejected. Increase the cell or change the fraction. Amorphous generation, charge-state workflows, NEB, MD and catalytic activity prediction are outside this planner. For complex geometries, use your own ordered parent POSCARs.
+
+## Gaudi and literature
+
+- **Skip** prepares original geometries. To use Studio manually, unpack the export, select only its `studio/` directory in Studio, keep the same cell policy and import its downloaded ZIP under **Run**. Use the full original input set. The importer checks original byte hashes, coordinates of frozen atoms, species order, constraints, cell policy, shortlist consistency and force convergence.
+- **Pre-relax all** retains every valid converged Studio result. **Screen** uses Studio's within-group shortlist, including any diversity selections. Keep is a per-group low-energy target. Studio may add a diverse structure. Use separate families for competing controls that must survive. The simple unchanged-upload path uses one family, with additional grouping by Studio. For mandatory controls, use **Pre-relax all** or separate runs.
+- Choose a model that covers the chemistry. Fixed cells are the default. Cell relaxation requires unconstrained bulk input. Studio runs one HPU with up to 1,000 FIRE steps. Local cancel stops subsequent processing and polling. Check the Studio job ID for already launched work. An interrupted or ambiguous POST is never automatically repeated.
+- A failed Studio transfer leaves the validated originals available and withholds unverified VASP starts. Nonconverged or chemically flagged cases are held for review. Check for reconstruction and compare representative cases with DFT. MLIP energies are only comparable inside a compatible group. Never rank different compositions by total energy or infer activity from a screening rank.
+- For a completed Studio run, **Settings → VASP settings → Reuse Studio results** reapplies the VASP settings and script profiles to the validated selection without a planner or HPU call. This keeps the original seed and geometries. Use **Revise** for structural changes.
+- Literature retrieval runs alongside Studio. Up to four public OpenAlex searches use formulas, elements and fixed scientific terms. Disable literature review for confidential compositions. The review selects up to six papers and can inspect up to three available methods texts with a key. The embedding endpoint sees topic and bibliographic text. The research model sees excerpts and topic context. Verified excerpts and citation IDs support the review. Read the linked papers before relying on an interpretation. The search is a focused screen and may miss systems in heterogeneous batches.
+
+## VASP and ASU handoff
+
+The **VASP** tab explains each estimate. Set common PAW labels and ENMAX values from the licensed datasets for the whole batch. The default trial cutoff is the larger of 500 eV and 1.3 times the largest supplied ENMAX rounded up. Missing data is flagged. The default reciprocal spacing is 0.22 Å⁻¹. The Γ-centered mesh uses the full reciprocal vectors, with one point along inferred vacuum axes. Automatic geometry uses an 8 Å empty-gap heuristic. Check porous cells, spin patterns, dispersion, dipoles, U, SOC and convergence against the quantity of interest. Relaxations keep the cell fixed. Literature findings suggest checks and cannot rewrite the decks.
+
+Upload your own single-case Slurm scripts with Unix line endings, a shebang and SBATCH directives. Each runs from the case folder. Set inclusive atom, full mesh point, ENCUT and optional relative work bounds using the range you benchmarked. The work estimate scales with atom count, full mesh, estimated plane waves and spin channels. It is not a walltime or memory guarantee. Unset limits are unrestricted. The tightest matching bounds win, with input order breaking ties. Direct `vasp_gam` commands are excluded for multi-point meshes. Leave no ambiguity around wrappers. If nothing matches, the app exports inputs without a script.
+
+The ZIP contains `workflow.json`, `cases.csv`, `review.md`, `studio/`, `all/` with originals and records, and `VASP/` for eligible cases. Each deck has POSCAR, INCAR, KPOINTS, POTCAR.spec and a matching submit.sh when available. No licensed POTCAR bytes leave the cluster.
+
+Unpack to a clean private directory on the cluster. Use Python 3.10 or later and point `PAW_ROOT` at the directory containing each `<label>/POTCAR`. Set `APPROVED_SCRIPTS` to a separate directory of reviewed .sh, .slurm or .sbatch files. Run the bundled helper from the extraction root.
+
+```bash
+python3 jarvis_stage.py VASP --potentials "$PAW_ROOT" --trusted "$APPROVED_SCRIPTS" --check
+```
+
+This verifies the entire batch without writing or submitting. Omit `--trusted` to check only inputs and potentials when scripts are missing. Remove `--check` to assemble local POTCARs. The following separate command also submits every case, so use it only after reviewing the batch and resource budget.
+
+```bash
+python3 jarvis_stage.py VASP --potentials "$PAW_ROOT" --trusted "$APPROVED_SCRIPTS" --submit
+```
+
+Submission requires byte-identical approved scripts. The helper records attempts in `.jarvis-sbatch` per folder. If submission is interrupted, check the scheduler receipts before retrying. An earlier submission can succeed even if a later one fails.

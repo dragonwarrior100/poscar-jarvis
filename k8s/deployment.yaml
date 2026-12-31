@@ -3,9 +3,18 @@ kind: ConfigMap
 metadata:
   name: poscar-jarvis-config
 data:
-  # Fill in from Voyager's API-key docs page (Phase 0 confirms the exact URL)
+  # Voyager model names are independently configurable for each role.
   VOYAGER_BASE_URL: "https://openai.rc.asu.edu/v1"
   VOYAGER_MODEL: "glm-5-3"
+  WORKFLOW_PLANNER: "kimi-k3-1-pro"
+  WORKFLOW_RESEARCH: "deepseek-v4-1-flash"
+  WORKFLOW_EMBEDDING: "qwen3-embedding-8b"
+  # Private Studio in this namespace. Set to "" to enable only the ZIP bridge.
+  GAUDI_STUDIO_URL: "http://gaudi-studio-web:8888"
+  WORKFLOW_DIR: "/tmp/poscar-jarvis-workflows"
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
   LOG_LEVEL: "info"
 ---
 apiVersion: apps/v1
@@ -25,6 +34,7 @@ spec:
       labels:
         app: poscar-jarvis
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: app
           image: ghcr.io/dragonwarrior100/poscar-jarvis:latest

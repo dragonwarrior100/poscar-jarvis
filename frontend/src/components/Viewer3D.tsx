@@ -387,6 +387,7 @@ function Viewer3D({
 
     return () => {
       observer.disconnect();
+      viewer.spin(false);
       viewer.clear();
       viewerRef.current = null;
       setViewerReady(false);
@@ -400,6 +401,8 @@ function Viewer3D({
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer || !cif) {
+      viewer?.clear();
+      setParseError(null);
       setLegend([]);
       return;
     }
@@ -441,7 +444,7 @@ function Viewer3D({
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer) return;
-    if (spinOn) {
+    if (spinOn && cif) {
       viewer.spin('y', 0.3);
     } else {
       viewer.spin(false);

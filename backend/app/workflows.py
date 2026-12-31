@@ -1,0 +1,752 @@
+"""Private single-user batch workspace. The remote compute boundary is Gaudi Studio."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import os
+import secrets
+import threading
+import time
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Annotated, Literal, Self
+
+from fastapi import APIRouter, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from filelock import FileLock, Timeout
+from pydantic import ConfigDict, Field, StringConstraints, model_validator
+from pymatgen.io.cif import CifWriter
+from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+from app import campaign_structures as structures
+from app import gaudi, literature, vasp_prep, workflow_ai
+from app.intent import Intent
+from app.workflow_ai import LIMIT, Plan, Strict
+
+router = APIRouter(prefix="/api/workflows", tags=["workflows"])
+log = logging.getLogger(__name__)
+ROOT = Path(os.getenv("WORKFLOW_DIR", "/tmp/poscar-jarvis-workflows"))
+RUNS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="campaign")
+SLOTS = threading.BoundedSemaphore(8)
+RESEARCH = ThreadPoolExecutor(max_workers=1, thread_name_prefix="literature")
+ID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+CASE = Annotated[str, StringConstraints(pattern=r"^c[0-9]{4}$")]
+ACTIVE = {"queued", "running"}
+STAGER = Path(__file__).resolve().parents[2] / "scripts" / "jarvis_stage.py"
+if not STAGER.is_file():
+    STAGER = Path(__file__).resolve().parent.parent / "scripts" / "jarvis_stage.py"
+
+
+class Upload(Strict):
+    name: str = Field(min_length=1, max_length=240)
+    poscar: str = Field(min_length=1, max_length=500_000)
+
+    # SHA-256 and atom order must refer to the actual uploaded bytes.
+    model_config = ConfigDict(str_strip_whitespace=False)
+
+
+class Request(Strict):
+    text: str = Field(min_length=1, max_length=4000)
+    parent_id: ID | None = None
+    base: Intent | None = None
+    inputs: list[Upload] = Field(default_factory=list, max_length=LIMIT)
+    seed: int | None = Field(default=None, ge=0, lt=2**32)
+    mode: Literal["off", "screen", "relax"] = "off"
+    cell: Literal["fixed", "bulk"] = "fixed"
+    model: Literal["matpes", "omat", "surface", "molecule", "r2scan"] = "matpes"
+    research: bool = True
+    restage: bool = False
+    settings: vasp_prep.Settings = Field(default_factory=vasp_prep.Settings)
+    profiles: list[vasp_prep.Profile] = Field(default_factory=list, max_length=32)
+    keep: int = Field(default=5, ge=1, le=100)
+    batch: int = Field(default=3, ge=1, le=16)
+    fmax: float = Field(default=0.05, ge=0.005, le=1)
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if sum(len(u.poscar.encode()) for u in self.inputs) > 32 * 1024**2:
+            raise ValueError("Split inputs into batches smaller than 32 MiB")
+        if self.cell == "bulk" and self.model in {"surface", "molecule"}:
+            raise ValueError("Surface and molecule models require fixed cells")
+        if self.base and (self.inputs or self.parent_id):
+            raise ValueError("Choose either a current build or a batch")
+        if self.parent_id and self.inputs:
+            raise ValueError("Use a new workflow for replacement uploads")
+        if len({p.name for p in self.profiles}) != len(self.profiles):
+            raise ValueError("Use distinct profile names")
+        return self
+
+
+def _save(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf8"
+    )
+    tmp.replace(path)
+
+
+def _load(path: Path) -> dict:
+    if not path.is_file():
+        raise HTTPException(404, "Run or candidate not found")
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+def _queries(cases: dict[str, dict], plan: Plan) -> list[str]:
+    """Public search contains only element symbols, formulas and fixed terms."""
+    by_system = {}
+    for case in cases.values():
+        elements = tuple(sorted(set(case["poscar"].splitlines()[5].split())))
+        by_system.setdefault(elements, case["formula"])
+    queries = []
+    for spec in plan.series:
+        if spec.compositions:
+            alloy = sorted({el for mix in spec.compositions for el in mix})
+            queries.append(" ".join(alloy) + " alloy catalyst DFT")
+    systems = sorted(by_system, key=len, reverse=True)
+    queries.extend(by_system[key] + " density functional theory" for key in systems)
+    queries.extend(" ".join(key) + " VASP" for key in systems)
+    return list(dict.fromkeys(queries))[:4]
+
+
+class Cancelled(Exception):
+    pass
+
+
+def _message(exc: Exception) -> str:
+    if isinstance(exc, (ValueError, TimeoutError)) and not isinstance(
+        exc, json.JSONDecodeError
+    ):
+        return str(exc)[:450]
+    # Do not return raw transport errors, URLs, script bodies or service responses.
+    return f"{type(exc).__name__}. Check configured services and input files."
+
+
+def _bundle(folder: Path, state: dict, details: dict, files: dict) -> None:
+    """Write separate trees for Studio, all geometries and selected VASP starts."""
+    index = io.StringIO()
+    columns = [
+        "id",
+        "label",
+        "formula",
+        "nsites",
+        "status",
+        "selection",
+        "group",
+        "energy_eV",
+        "delta_eV",
+        "profile",
+        "error",
+    ]
+    writer = csv.DictWriter(index, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    for row in state["cases"]:
+        writer.writerow(
+            {
+                k: "'" + v
+                if isinstance(v, str) and v.lstrip().startswith(("=", "@", "+", "-"))
+                else v
+                for k, v in row.items()
+            }
+        )
+    tmp = folder / "bundle.tmp"
+    with zipfile.ZipFile(
+        tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3
+    ) as z:
+
+        def put(path: str, obj: dict) -> None:
+            z.writestr(
+                path, json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False)
+            )
+
+        put("workflow.json", state)
+        z.writestr("cases.csv", index.getvalue())
+        if STAGER.is_file():
+            z.write(STAGER, "jarvis_stage.py")
+        z.writestr(
+            "README.txt",
+            "studio/ is the input for Gaudi Studio. Archive all/ for reproducibility.\n"
+            "VASP/ contains selected starting geometries only. A partial, review or failed result may have none.\n"
+            "POTCAR.spec lists required PAW labels in order. No licensed potential is included.\n"
+            "Inspect warnings and convergence. On the cluster, run python3 jarvis_stage.py VASP --potentials /path/to/potpaw_PBE --check\n"
+            "Remove --check to assemble potentials. Submission also requires --submit --trusted /path/to/approved/scripts\n"
+            "Compare MLIP energies only inside one group. DFT verification remains necessary.\n",
+        )
+        z.writestr(
+            "review.md",
+            state["review"]
+            + "\n\n"
+            + "\n".join(
+                f"{n}. {p['title']} ({p.get('year') or 'n.d.'}) {p['url']}"
+                for n, p in enumerate(state["papers"], 1)
+            ),
+        )
+        for name, value in files.items():
+            z.writestr("studio/" + name, value)
+        for cid, detail in details.items():
+            root = "all/" + cid + "/"
+            z.writestr(root + "POSCAR.original", detail["original"])
+            z.writestr(root + "POSCAR", detail["poscar"])
+            put(
+                root + "record.json",
+                {
+                    k: v
+                    for k, v in detail.items()
+                    if k not in {"original", "poscar", "vasp"}
+                },
+            )
+            if not detail.get("vasp"):
+                continue
+            v = detail["vasp"]
+            put(
+                root + "recommendation.json",
+                {k: value for k, value in v.items() if k != "script"},
+            )
+            if not detail.get("stage"):
+                continue
+            root = "VASP/" + cid + "/"
+            z.writestr(root + "POSCAR", detail["poscar"])
+            z.writestr(root + "INCAR", v["incar"])
+            z.writestr(root + "KPOINTS", v["kpoints"])
+            z.writestr(root + "POTCAR.spec", "\n".join(v["potentials"]) + "\n")
+            if v["script"]:
+                z.writestr(root + "submit.sh", v["script"])
+    tmp.replace(folder / "bundle.zip")
+
+
+class Campaign:
+    def __init__(self, folder: Path, request: Request, state: dict):
+        self.folder = folder
+        self.lock = FileLock(folder / "worker.lock", thread_local=False)
+        self.req = request
+        self.state = state
+        self.details: dict[str, dict] = {}
+        self.cases: dict[str, dict] = {}
+        self.partial = False
+
+    def checkpoint(self, **updates: object) -> None:
+        self.state.update(updates)
+        self.state["updated"] = time.time()
+        _save(self.folder / "status.json", self.state)
+
+    def stop(self) -> None:
+        if (self.folder / "cancel").exists():
+            raise Cancelled
+
+    def note(self, message: str) -> None:
+        if message and message not in self.state["notes"]:
+            self.state["notes"].append(message)
+
+    def update(self, row: dict, case: dict, result: dict | None = None) -> None:
+        """Only validated candidates reach this point. Keep raw input and relaxed POSCAR."""
+        cid = row["id"]
+        detail = {**case, "original": case["poscar"], "stage": False, "vasp": None}
+        if result:
+            for key in ("selection", "energy_eV", "delta_eV", "group"):
+                if key in result:
+                    row[key] = result[key]
+            detail["mlip"] = {
+                k: v for k, v in result.items() if k not in {"poscar", "checks"}
+            }
+            if result["selection"] == "error":
+                row.update(status="error", error=result["error"])
+                self.partial = True
+            else:
+                detail.update(
+                    poscar=result["poscar"],
+                    checks=result["checks"],
+                    warnings=[
+                        *case["warnings"],
+                        *[
+                            c["message"]
+                            for c in result["checks"]
+                            if c["severity"] == "warning"
+                        ],
+                    ],
+                )
+                if result["selection"] == "review":
+                    self.partial = True
+                    row.update(
+                        status="review",
+                        error=result.get("note")
+                        or "Check geometry or force convergence",
+                    )
+                elif result["selection"] in gaudi.SELECTED:
+                    row.update(status="ready")
+                else:
+                    row.update(status=result["selection"])
+        else:
+            row.update(status="ready", selection="original")
+        if row["status"] == "ready":
+            try:
+                deck = vasp_prep.prepare(
+                    detail["poscar"], self.req.settings, self.req.profiles
+                )
+                row.update(profile=deck["profile"])
+                detail.update(vasp=deck, stage=True)
+            except Exception as exc:  # noqa: BLE001 - one failed deck must not discard the batch
+                self.partial = True
+                row.update(status="review", error=_message(exc))
+        self.details[cid] = detail
+        _save(self.folder / (cid + ".json"), detail)
+
+    def build(self, plan: Plan) -> None:
+        req = self.req
+        candidates = list(structures.expand(plan, self.state["seed"]))
+        factory = structures.Factory(plan, [u.poscar for u in req.inputs])
+        rows = [{"id": c.id, "label": c.label, "status": "queued"} for c in candidates]
+        self.checkpoint(stage="Building structures", total=len(rows), cases=rows)
+        seen = {}
+        for i, (row, item) in enumerate(zip(rows, candidates), 1):
+            self.stop()
+            try:
+                case = factory.build(item)
+                # Ignore the POSCAR comment when checking for identical repeats.
+                signature = (case["family"], case["poscar"].partition("\n")[2])
+                if signature in seen and plan.series[item.series].upload is None:
+                    row.update(
+                        status="duplicate", selection="same input as " + seen[signature]
+                    )
+                else:
+                    seen[signature] = item.id
+                    self.cases[item.id] = case
+                    seed_detail = {
+                        **case,
+                        "original": case["poscar"],
+                        "stage": False,
+                        "vasp": None,
+                    }
+                    _save(self.folder / (item.id + ".json"), seed_detail)
+                    self.details[item.id] = seed_detail
+                    row.update(
+                        status="built", formula=case["formula"], nsites=case["nsites"]
+                    )
+            except Exception as exc:  # noqa: BLE001 - keep per-candidate build errors isolated
+                self.partial = True
+                row.update(status="error", error=_message(exc))
+            self.checkpoint(done=i)
+        if not self.cases:
+            raise ValueError(
+                "No structures passed validation. Inspect each case and revise the request."
+            )
+
+    def collect(self) -> dict:
+        req = self.req
+
+        def notify(stage: str, job: str | None) -> None:
+            self.checkpoint(stage=stage, gaudi_id=job)
+
+        if req.cell == "bulk":
+            for c in self.cases.values():
+                s = structures.parse_poscar(c["poscar"])
+                if (
+                    c.get("slab")
+                    or c.get("molecule")
+                    or req.settings.geometry in {"molecule", "slab"}
+                    or not structures.flags(s).all()
+                    or vasp_prep.prepare(c["poscar"], {"geometry": "auto"}, [])[
+                        "geometry"
+                    ]
+                    != "bulk"
+                ):
+                    raise ValueError(
+                        "Cell relaxation requires unconstrained bulk structures"
+                    )
+        if (self.folder / "import.zip").is_file():
+            self.checkpoint(stage="Checking Studio results")
+            results, meta = gaudi.read_results(
+                (self.folder / "import.zip").read_bytes(),
+                self.cases,
+                {"cell": req.cell},
+            )
+            self.state["requested_studio"] = {
+                k: self.state[k]
+                for k in ("mode", "model", "cell", "batch", "keep", "fmax")
+            }
+            self.state.update(
+                {k: meta["options"][k] for k in self.state["requested_studio"]}
+            )
+            self.note(
+                "Studio ZIP imported. Mode, model and force threshold reflect the archived run."
+            )
+        else:
+            blob = gaudi.run(self.cases, self.state, notify, self.stop)
+            self.stop()
+            self.checkpoint(stage="Checking Studio results")
+            results, meta = gaudi.read_results(blob, self.cases, self.state)
+        self.state["studio"] = meta
+        return results
+
+    def process(self) -> None:
+        req = self.req
+        self.stop()
+        self.checkpoint(status="running", stage="Planning the sweep")
+        parent = _load(ROOT / req.parent_id / "status.json") if req.parent_id else {}
+        context = parent.get("plan") or parent.get("last_plan")
+        prior = Plan.model_validate(context) if context else None
+        prior_text = parent.get("conversation") or parent.get("text")
+        if prior:
+            self.state["last_plan"] = context
+        imported = (self.folder / "import.zip").exists()
+        if imported or req.restage:
+            plan = prior
+        else:
+            plan = workflow_ai.plan(
+                req.text,
+                req.base,
+                prior,
+                [u.name for u in req.inputs],
+                prior_text,
+                self.state["mock"],
+            )
+        self.stop()
+        if plan.question:
+            self.state["conversation"] = "\n".join(
+                filter(None, [prior_text, req.text, plan.question])
+            )[-10000:]
+        else:
+            self.state.pop("last_plan", None)
+            self.state["plan"] = plan.model_dump(mode="json", exclude_none=True)
+        for note in plan.assumptions:
+            self.note(note)
+        if plan.question:
+            self.checkpoint(
+                status="clarify", question=plan.question, stage="Clarification needed"
+            )
+            return
+        cached = {}
+        if imported or req.restage:
+            self.state.update(cases=[], done=0, total=parent["total"])
+            for old in parent["cases"]:
+                row = {
+                    key: old[key]
+                    for key in (
+                        "id",
+                        "label",
+                        "formula",
+                        "nsites",
+                        "status",
+                        "selection",
+                        "error",
+                    )
+                    if key in old
+                }
+                self.state["cases"].append(row)
+                if "formula" in row:
+                    original = _load(ROOT / req.parent_id / (row["id"] + ".json"))
+                    previous_result = original.pop("mlip", None)
+                    if req.restage:
+                        if not previous_result:
+                            raise ValueError("Previous Studio record is incomplete")
+                        cached[row["id"]] = {
+                            **previous_result,
+                            "poscar": original["poscar"],
+                            "checks": original["checks"],
+                        }
+                    original["poscar"] = original["original"]
+                    self.cases[row["id"]] = original
+                    original.update(vasp=None, stage=False)
+                    self.details[row["id"]] = original
+                    _save(self.folder / (row["id"] + ".json"), original)
+                    row.update(status="built")
+                    row.pop("selection", None)
+                    row.pop("error", None)
+                elif row["status"] == "error":
+                    self.partial = True
+        else:
+            self.build(plan)
+        self.stop()
+        study = None
+        if req.research and (imported or req.restage) and parent.get("papers"):
+            self.state.update(
+                {k: parent.get(k) for k in ("papers", "review", "queries")}
+            )
+            self.note("Reused the literature review for these same inputs.")
+        elif req.research:
+            self.checkpoint(stage="Retrieving papers")
+            study = RESEARCH.submit(
+                literature.research,
+                _queries(self.cases, plan),
+                req.text,
+                mock=self.state["mock"],
+            )
+        files = gaudi.files_for(self.cases, req.cell)
+        results = {}
+        advanced = req.mode != "off" or imported
+        if req.restage:
+            results = cached
+            self.state.update(studio=parent["studio"], gaudi_id=parent.get("gaudi_id"))
+            self.note(
+                "Reused validated Studio geometries and selection. No new HPU job was launched."
+            )
+        elif advanced:
+            try:
+                results = self.collect()
+            except Cancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - preserve validated originals on a Studio failure
+                self.partial = True
+                self.note(_message(exc))
+                self.note(
+                    "No VASP starts staged. The original Studio inputs are available in the ZIP."
+                )
+        else:
+            self.note("Prepared original geometries without MLIP relaxation.")
+        self.checkpoint(stage="Preparing VASP inputs", done=0)
+        for i, row in enumerate(self.state["cases"], 1):
+            self.stop()
+            cid = row["id"]
+            if cid in self.cases:
+                if advanced and not results:
+                    row.update(status="review", selection="awaiting Studio")
+                else:
+                    self.update(row, self.cases[cid], results.get(cid))
+            if i % 10 == 0:
+                self.checkpoint(done=i)
+        if study is not None:
+            self.checkpoint(stage="Reviewing published methods")
+            try:
+                while not study.done():
+                    self.stop()
+                    time.sleep(0.25)
+                evidence = study.result()
+                for note in evidence.pop("notes"):
+                    self.note(note)
+                self.state.update(evidence)
+            except Cancelled:
+                raise
+            except Exception:  # noqa: BLE001 - literature is an independent optional service
+                self.note("Literature service unavailable. Settings are provisional.")
+            if not self.state["papers"] and not self.state["mock"]:
+                self.partial = True
+        self.stop()
+        ready = [d for d in self.details.values() if d.get("stage")]
+        if any(not d["vasp"]["script"] for d in ready):
+            self.note(
+                "Some cases have no matching Slurm profile. Add a trusted script and matching bounds."
+            )
+        if any(d["vasp"]["missing_enmax"] for d in ready):
+            self.note(
+                "Provisional cutoff. Check the actual PAW ENMAX values on the cluster."
+            )
+        if advanced:
+            self.note(
+                "MLIP energies are comparable only within each group. Confirm rankings in DFT."
+            )
+        self.checkpoint(
+            stage="Packaging results", done=self.state["total"], staged=len(ready)
+        )
+        terminal = {
+            "status": "partial" if self.partial else "complete",
+            "stage": f"{len(ready)} VASP starts prepared",
+        }
+        _bundle(self.folder, {**self.state, **terminal}, self.details, files)
+        self.stop()
+        self.checkpoint(**terminal)
+
+    def execute(self) -> None:
+        try:
+            self.process()
+        except Cancelled:
+            self.note(
+                "Stopped local processing. Check Studio for any already dispatched HPU job."
+            )
+            self.checkpoint(status="cancelled", stage="Cancelled")
+        except Exception as exc:  # noqa: BLE001 - background jobs must always report terminal status
+            log.warning("Workflow stopped (%s)", type(exc).__name__)
+            self.note(_message(exc))
+            self.checkpoint(status="failed", stage="Workflow stopped")
+        finally:
+            self.lock.release()
+            SLOTS.release()
+            (self.folder / "import.zip").unlink(missing_ok=True)
+
+
+def _start(req: Request, blob: bytes | None = None) -> dict:
+    if req.parent_id:
+        prior = status(req.parent_id)
+        if prior["status"] in ACTIVE:
+            raise HTTPException(409, "The previous revision is still running")
+        original = Request.model_validate(_load(ROOT / req.parent_id / "request.json"))
+        req.inputs = original.inputs
+        req.base = (
+            original.base if not (prior.get("plan") or prior.get("last_plan")) else None
+        )
+        if req.seed is None:
+            req.seed = prior["seed"]
+    if req.restage:
+        if (
+            not req.parent_id
+            or not prior.get("studio")
+            or prior["status"] not in {"complete", "partial"}
+        ):
+            raise HTTPException(409, "Restaging requires a completed Studio revision")
+        for key in ("mode", "cell", "model", "batch", "fmax", "keep", "seed", "text"):
+            setattr(req, key, prior[key])
+    if req.mode != "off" and not req.restage and not gaudi.service() and blob is None:
+        raise HTTPException(
+            409, "Configure GAUDI_STUDIO_URL or use off mode and import results."
+        )
+    if not SLOTS.acquire(blocking=False):
+        raise HTTPException(429, "Queue full. Retry after a run finishes.")
+    try:
+        uid = uuid.uuid4().hex
+        folder = ROOT / uid
+        folder.mkdir(mode=0o700, parents=True)
+        if req.seed is None:
+            req.seed = secrets.randbits(32)
+        state = dict(
+            id=uid,
+            status="queued",
+            stage="Queued",
+            done=0,
+            total=0,
+            notes=[],
+            cases=[],
+            papers=[],
+            review="",
+            question=None,
+            gaudi_id=None,
+            plan=None,
+            mock=_mock(),
+            planner=workflow_ai.PLANNER,
+            research_model=workflow_ai.RESEARCH,
+            embedding=os.getenv("WORKFLOW_EMBEDDING", "qwen3-embedding-8b"),
+            **req.model_dump(mode="json", exclude={"base", "inputs", "profiles"}),
+        )
+        _save(
+            folder / "request.json",
+            req.model_dump(mode="json", exclude={"parent_id", "restage"}),
+        )
+        if blob is not None:
+            (folder / "import.zip").write_bytes(blob)
+        worker = Campaign(folder, req, state)
+        worker.lock.acquire()
+        try:
+            worker.checkpoint()
+            RUNS.submit(worker.execute)
+        except Exception:
+            worker.lock.release()
+            raise
+        return {"id": uid}
+    except Exception:
+        SLOTS.release()
+        raise
+
+
+def _mock() -> bool:
+    return os.getenv("DEV_MOCK") == "1"
+
+
+@router.get("/config")
+def config() -> dict:
+    return {
+        "mock": _mock(),
+        "gaudi": bool(gaudi.service()),
+        "planner": workflow_ai.PLANNER,
+        "embedding": os.getenv("WORKFLOW_EMBEDDING", "qwen3-embedding-8b"),
+        "limit": LIMIT,
+    }
+
+
+@router.post("", status_code=202)
+def start(req: Request) -> dict:
+    return _start(req)
+
+
+@router.get("/{uid}")
+def status(uid: ID) -> dict:
+    path = ROOT / uid / "status.json"
+    state = _load(path)
+    if state["status"] in ACTIVE:
+        # Across both uvicorn workers, a lost lock means the original worker died.
+        # Never resubmit automatically when a remote launch may have succeeded.
+        try:
+            with FileLock(path.with_name("worker.lock"), timeout=0):
+                state = _load(path)
+                if state["status"] in ACTIVE:
+                    state.update(
+                        status="failed", stage="Worker interrupted", updated=time.time()
+                    )
+                    state["notes"].append(
+                        "Check Studio for an existing job before rerunning."
+                    )
+                    _save(path, state)
+        except Timeout:
+            pass
+    return state
+
+
+@router.post("/{uid}/cancel")
+def cancel(uid: ID) -> dict:
+    if status(uid)["status"] in ACTIVE:
+        (ROOT / uid / "cancel").touch()
+    return {"id": uid}
+
+
+@router.post("/{uid}/import", status_code=202)
+def import_results(uid: ID, file: UploadFile) -> dict:
+    parent = status(uid)
+    if parent["status"] not in {"complete", "partial"} or not parent["cases"]:
+        raise HTTPException(409, "Finish building the inputs first")
+    blob = file.file.read(gaudi.MAX_ZIP + 1)
+    if len(blob) > gaudi.MAX_ZIP or not zipfile.is_zipfile(io.BytesIO(blob)):
+        raise HTTPException(422, "Expected a Studio results ZIP up to 64 MiB")
+    req = Request.model_validate(_load(ROOT / uid / "request.json"))
+    req.parent_id = uid
+    return _start(req, blob)
+
+
+@router.get("/{uid}/cases/{cid}")
+def case_detail(uid: ID, cid: CASE) -> dict:
+    case = _load(ROOT / uid / (cid + ".json"))
+    s = structures.parse_poscar(case["poscar"])
+    try:
+        group = SpacegroupAnalyzer(s, symprec=0.01).get_space_group_symbol()
+    except Exception:  # noqa: BLE001 - symmetry is optional for preview
+        group = None
+    stage = (
+        "MLIP result"
+        if "mlip" in case and "error" not in case["mlip"]
+        else "starting geometry"
+    )
+    build = {
+        "job_id": f"{uid}-{cid}",
+        "poscar": case["poscar"],
+        "formula": case["formula"],
+        "nsites": len(s),
+        "mp_id": case["mp_id"],
+        "assumptions": case["assumptions"],
+        "checks": case["checks"],
+        "warnings": list(dict.fromkeys(case["warnings"])),
+        "seed": case["seed"],
+        "spacegroup": group,
+        "narration": f"{case['formula']}, {len(s)} atoms, {stage}.",
+        "cif": str(CifWriter(s)),
+        "lattice": dict(
+            zip(("a", "b", "c", "alpha", "beta", "gamma"), s.lattice.parameters)
+        ),
+    }
+    v = case.get("vasp")
+    if v:
+        v.pop("script", None)
+    return {
+        "build": build,
+        "original": case["original"],
+        "vasp": v,
+        "mlip": case.get("mlip"),
+    }
+
+
+@router.get("/{uid}/bundle")
+def bundle(uid: ID) -> FileResponse:
+    path = ROOT / uid / "bundle.zip"
+    if status(uid)["status"] not in {"complete", "partial"} or not path.is_file():
+        raise HTTPException(409, "No completed bundle available")
+    return FileResponse(
+        path, filename=f"jarvis-{uid[:10]}.zip", media_type="application/zip"
+    )

@@ -1,0 +1,15 @@
+**
+!backend/
+!backend/pyproject.toml
+!backend/app/
+!backend/app/**
+!frontend/
+!frontend/**
+!scripts/
+!scripts/jarvis_stage.py
+**/.env*
+**/node_modules
+**/__pycache__
+**/*.pyc
+frontend/dist
+backend/app/static

@@ -54,6 +54,11 @@ def _apply_supercell(structure: Structure, op: SupercellOp) -> Structure:
     validator guarantees integers and a positive determinant. The input is
     copied so the operation stays pure.
     """
+    matrix = np.array(op.scaling)
+    if matrix.ndim == 1:
+        matrix = np.diag(matrix)
+    if np.max(np.abs(matrix)) > 50 or len(structure) * round(np.linalg.det(matrix)) > 2000:
+        raise ValueError("Reduce the supercell to at most 2000 atoms and matrix entries to ±50")
     result = structure.copy()
     result.make_supercell(op.scaling)
     log.info(

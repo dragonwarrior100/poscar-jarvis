@@ -82,6 +82,8 @@ class TestGenerateStream:
         assert done["result"]["poscar"]
         assert done["result"]["seed"] >= 0
         assert done["result"]["narration"]
+        assert done["intent"]["source"]["value"]
+        assert done["changes"] == []
 
     def test_first_event_has_zero_elapsed_and_every_event_carries_elapsed(self):
         with client.stream(
@@ -162,6 +164,8 @@ class TestRefineStream:
         assert done["result"]["nsites"] == 191
         assert done["result"]["formula"] == "Ti64O127"
         assert done["result"]["seed"] == 42
+        assert done["intent"]["operations"][0]["scaling"] == [4, 4, 1]
+        assert done["changes"]
 
     def test_clarifying_refinement_is_an_error_event(self):
         # A different material is a "start a new chat" answer: never built.

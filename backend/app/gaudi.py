@@ -1,0 +1,314 @@
+"""Client for the existing single-HPU Voyager Studio deployment."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import time
+import zipfile
+from collections import defaultdict
+from collections.abc import Callable
+
+import httpx
+import numpy as np
+
+from app.campaign_structures import checked, flags, parse_poscar
+
+MAX_ZIP = 64 * 1024**2
+SELECTED = {"relaxed", "low energy", "diversity"}
+
+
+def service() -> str:
+    return (
+        ""
+        if os.getenv("DEV_MOCK") == "1"
+        else os.getenv("GAUDI_STUDIO_URL", "").rstrip("/")
+    )
+
+
+def files_for(cases: dict[str, dict], cell: str) -> dict[str, str]:
+    files = {}
+    for cid, case in cases.items():
+        files[f"{cid}/POSCAR"] = case["poscar"]
+        files[f"{cid}/case.json"] = json.dumps({"family": case["family"], "cell": cell})
+    return files
+
+
+def run(
+    cases: dict[str, dict],
+    options: dict,
+    notify: Callable[[str, str | None], None],
+    stop: Callable[[], None],
+) -> bytes:
+    """Submit at most once after acceptance. Never retry an ambiguous POST."""
+    url = service()
+    if not url:
+        raise ValueError(
+            "Gaudi is not configured. Export the studio directory and import its result ZIP."
+        )
+    data = {k: options[k] for k in ("mode", "cell", "model", "batch", "fmax", "keep")}
+    data.update(files=files_for(cases, options["cell"]), steps=1000, chips=1)
+    if len(json.dumps(data).encode()) > MAX_ZIP:
+        raise ValueError("Batch exceeds Studio's upload limit, split the run.")
+    deadline = time.monotonic() + float(os.getenv("GAUDI_TIMEOUT_SECONDS", "21600"))
+    with httpx.Client(base_url=url + "/", timeout=50, follow_redirects=False) as client:
+        page = client.get("").raise_for_status().text
+        match = re.search(
+            r"""const\s+session\s*=\s*["']([a-zA-Z0-9_-]{16,100})["']""", page
+        )
+        if not match:
+            raise ValueError(
+                "Studio session unavailable. Check the private service URL."
+            )
+        while True:
+            stop()
+            response = client.post(
+                "runs", headers={"X-Studio-Session": match[1]}, json=data
+            )
+            if (
+                response.status_code != 409
+                or "already running" not in response.text.lower()
+            ):
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("Timed out waiting for the HPU")
+            notify("Waiting for the current Studio batch", None)
+            time.sleep(4)
+        job = response.raise_for_status().json()["id"]
+        if not isinstance(job, str) or not re.fullmatch("[a-f0-9]{16}", job):
+            raise ValueError("Unexpected Studio run ID")
+        notify("Gaudi · starting", job)
+        failures = 0
+        while True:
+            stop()
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    "Studio monitoring time limit reached. Check the Studio run ID."
+                )
+            try:
+                state = client.get(f"runs/{job}").raise_for_status().json()
+                failures = 0
+            except httpx.TransportError:
+                failures += 1
+                if failures >= 4:
+                    raise
+                time.sleep(3)
+                continue
+            if state.get("state") == "complete":
+                break
+            if state.get("state") != "running":
+                raise ValueError(f"Studio run {job} failed. Inspect the Studio log.")
+            p = state.get("progress") or {}
+            notify(
+                f"Gaudi · {p.get('completed', p.get('done', 0))}/{len(cases)} · FIRE {p.get('step') or '…'}",
+                job,
+            )
+            time.sleep(3)
+        stop()
+        result = bytearray()
+        with client.stream("GET", f"runs/{job}/download") as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                result.extend(chunk)
+                if len(result) > MAX_ZIP:
+                    raise ValueError("Studio ZIP exceeds 64 MiB")
+        return bytes(result)
+
+
+def _verify(original: str, final: str, cell: str, slab: bool = False) -> list[dict]:
+    a, b = parse_poscar(original), parse_poscar(final)
+    if list(a.species) != list(b.species) or not np.array_equal(flags(a), flags(b)):
+        raise ValueError("Gaudi changed species order or constraints")
+    if cell == "fixed":
+        if not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-6, rtol=0):
+            raise ValueError("Gaudi changed the fixed cell")
+    elif not flags(a).all():
+        raise ValueError("Bulk relaxation cannot have constraints")
+    shift = a.frac_coords - b.frac_coords
+    if np.any(np.abs((shift - np.rint(shift))[~flags(a)]) > 1e-6):
+        raise ValueError("Gaudi changed frozen coordinates")
+    return checked(b, slab=slab)
+
+
+def _number(value: object) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("Expected finite numerical Studio metadata")
+    return float(value)
+
+
+def read_results(
+    blob: bytes, cases: dict[str, dict], expected: dict | None = None
+) -> tuple[dict, dict]:
+    """Reconcile by original bytes instead of untrusted file order. Never extract archive paths."""
+    pending = defaultdict(list)
+    for cid, case in cases.items():
+        pending[case["sha"]].append(cid)
+    resolved = {}
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        names = z.namelist()
+        if (
+            len(names) > 6000
+            or len(set(names)) != len(names)
+            or sum(f.file_size for f in z.infolist()) > 256 * 1024**2
+        ):
+            raise ValueError("Ambiguous or oversized Studio ZIP")
+
+        def read(path: str, limit: int = 1_000_000) -> bytes:
+            if path not in names or z.getinfo(path).file_size > limit:
+                raise ValueError(f"Missing or oversized Studio file {path}")
+            return z.read(path)
+
+        plan = json.loads(read("plan.json", 4_000_000))
+        opts = plan["options"]
+        mode = opts["mode"]
+        if mode not in {"screen", "relax"} or opts["cell"] not in {"fixed", "bulk"}:
+            raise ValueError("Unknown Studio settings")
+        if (
+            opts.get("model") not in {"matpes", "omat", "r2scan", "surface", "molecule"}
+            or not 0 < _number(opts["fmax"]) <= 1
+        ):
+            raise ValueError("Unexpected Studio model or force threshold")
+        if any(
+            type(opts.get(k)) is not int or not 1 <= opts[k] <= limit
+            for k, limit in (("batch", 16), ("keep", 100))
+        ):
+            raise ValueError("Unsupported Studio batch or shortlist size")
+        if expected and any(
+            opts[k] != expected[k]
+            for k in ("mode", "model", "cell", "fmax", "keep", "batch")
+            if k in expected
+        ):
+            raise ValueError("Studio settings mismatch")
+        data = json.loads(read("results.json", 8_000_000))
+        rows = data["results"]
+        if len(rows) != len(cases) or data["summary"]["inputs"] != len(cases):
+            raise ValueError("ZIP must cover exactly the exported candidates")
+        seen = set()
+        claimed = {
+            f"for-vasp/{r['id']}/POSCAR" for r in rows if r["selection"] in SELECTED
+        }
+        staged = {
+            n for n in names if n.startswith("for-vasp/") and n.endswith("/POSCAR")
+        }
+        if (
+            claimed != staged
+            or len(claimed) != data["summary"]["staged"]
+            or mode != data["summary"]["mode"]
+        ):
+            raise ValueError("Studio shortlist does not match summary")
+        for r in rows:
+            uid = r["id"]
+            if not re.fullmatch(r"[\w.+-]{1,96}", uid) or uid in seen:
+                raise ValueError("Invalid or duplicate Studio identifier")
+            seen.add(uid)
+            folder = "all/" + uid + "/"
+            sha = hashlib.sha256(read(folder + "POSCAR.original")).hexdigest()
+            matches = pending.get(sha)
+            if not matches or sha != r.get("source_sha256", sha):
+                raise ValueError("Studio source hashes do not match this workflow")
+            name = r["case"].split("/")[-1]
+            if name in matches:
+                matches.remove(name)
+                cid = name
+            elif len({cases[i]["family"] for i in matches}) > 1:
+                raise ValueError(
+                    "Identical inputs across families require the original case folders"
+                )
+            else:
+                cid = matches.pop()
+            if r["status"] == "ERROR":
+                resolved[cid] = {
+                    "selection": "error",
+                    "error": "Studio could not relax this candidate.",
+                }
+                continue
+            if r.get("cell") != opts["cell"]:
+                raise ValueError("Inconsistent cell policy in Studio output")
+            final = read(folder + "POSCAR").decode()
+            checks = _verify(
+                cases[cid]["poscar"], final, opts["cell"], cases[cid].get("slab", False)
+            )
+            selection = r["selection"]
+            if (
+                selection in SELECTED
+                and read(f"for-vasp/{uid}/POSCAR") != final.encode()
+            ):
+                raise ValueError(
+                    "Shortlisted geometry differs from the reviewed Studio output"
+                )
+            if selection not in SELECTED | {"duplicate", "reserve", "review"}:
+                raise ValueError("Unknown Studio selection")
+            if (
+                r["status"] != "READY"
+                or r.get("converged") is not True
+                or r.get("changed_pairs")
+                or not 0
+                <= _number(r["final_force_eV_A"])
+                <= _number(opts["fmax"]) + 1e-6
+            ):
+                selection = "review"
+            if (mode == "relax" and selection not in {"review", "relaxed"}) or (
+                mode == "screen" and selection == "relaxed"
+            ):
+                raise ValueError("Selection is inconsistent with Studio mode")
+            resolved[cid] = {
+                "poscar": final,
+                "checks": checks,
+                "selection": selection,
+                "energy_eV": _number(r["energy_eV"]),
+                "group": str(r["group"]),
+                "force": _number(r["final_force_eV_A"]),
+                "steps": int(r["steps"]),
+                "note": str(r.get("notes", ""))[:500],
+                "studio_case": uid,
+            }
+    minima = {}
+    fingerprints = {}
+    for cid, row in resolved.items():
+        if row["selection"] in {"error", "review"}:
+            continue
+        case = cases[cid]
+        a = parse_poscar(case["poscar"])
+        f = flags(a)
+        signature = (
+            case["family"],
+            tuple(a.species),
+            f.tobytes(),
+            a.frac_coords[~f].round(6).tobytes(),
+            a.lattice.matrix.round(7).tobytes() if opts["cell"] == "fixed" else None,
+        )
+        group = row["group"]
+        if mode == "screen" and fingerprints.setdefault(group, signature) != signature:
+            raise ValueError(
+                "Studio mixed comparison families, species, fixed geometries or cells"
+            )
+        minima[group] = min(minima.get(group, math.inf), row["energy_eV"])
+    if mode == "screen":
+        for row in resolved.values():
+            if row["selection"] not in {"error", "review"}:
+                row["delta_eV"] = row["energy_eV"] - minima[row["group"]]
+    metadata = {
+        "model": plan["model"],
+        "digest": plan.get("digest"),
+        "options": {
+            k: opts.get(k)
+            for k in (
+                "mode",
+                "model",
+                "fmax",
+                "batch",
+                "steps",
+                "keep",
+                "diverse",
+                "cell",
+                "duplicate",
+                "device",
+            )
+        },
+        "libraries": plan.get("libraries", {}),
+    }
+    return resolved, metadata

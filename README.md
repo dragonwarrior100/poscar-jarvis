@@ -6,17 +6,22 @@ The LLM only interprets your request into a structured intent; deterministic Pyt
 
 ---
 
+## Iterative materials workflows
+
+Open **Workflow** for single structures, catalyst composition sweeps, uploaded folders, Gaudi pre-relaxation and VASP preparation. The [workflow guide](WORKFLOWS.md) covers deployment, model choices, literature review, scientific checks and Slurm script selection. In mock mode choose **Use example**, then type **use 3 orderings** to revise it.
+
 ## Running locally (development)
 
 1. **Set up the environment**
 
    ```bash
    cd poscar-jarvis
+   python3.12 -m venv .venv
    source .venv/bin/activate
    cd backend
-   pip install -e .
+   pip install -e '.[dev]'
    cd ../frontend
-   npm install
+   npm ci
    ```
 
 2. **Start the backend (mock mode)**
@@ -26,7 +31,7 @@ The LLM only interprets your request into a structured intent; deterministic Pyt
    ```bash
    export DEV_MOCK=1
    cd poscar-jarvis/backend
-   ../.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+   ../.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
    ```
 
    When `DEV_MOCK=1`, the app:
@@ -41,7 +46,7 @@ The LLM only interprets your request into a structured intent; deterministic Pyt
 
    ```bash
    cd poscar-jarvis/frontend
-   npm run dev -- --host 0.0.0.0
+   npm run dev -- --host 127.0.0.1
    ```
 
 4. **Open the app**

@@ -3,7 +3,6 @@ import {
   BUILD_STAGES,
   build,
   download,
-  generate,
   generateStream,
   interpret,
   refine,
@@ -18,6 +17,8 @@ import VoiceSettings from './components/VoiceSettings';
 import Viewer3D from './components/Viewer3D';
 import useSpeech from './hooks/useSpeech';
 import useVoice from './hooks/useVoice';
+import { useWorkflow } from './workflow';
+import { WorkflowBar, WorkflowInspector, WorkflowSidebar, WorkflowStart } from './components/Workflow';
 
 // ---------------------------------------------------------------------------
 // Constants & small helpers
@@ -258,11 +259,14 @@ function NewChatIcon({ className = '' }: { className?: string }) {
 
 function App() {
   // --- Core state ----------------------------------------------------------
-  const [result, setResult] = useState<BuildResult | null>(null);
+  const [workflowMode, setWorkflowMode] = useState(false);
+  const [workflowText, setWorkflowText] = useState('');
+  const [single, setResult] = useState<BuildResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [clarifying, setClarifying] = useState<string | null>(null);
-  const [text, setText] = useState('');
+  const [builderText, setText] = useState('');
+  const text = workflowMode ? workflowText : builderText;
   const [history, setHistory] = useState<SessionEntry[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [assumptions, setAssumptions] = useState<string[]>([]);
@@ -276,7 +280,8 @@ function App() {
   // first, and `versionIndex` points at the one being displayed.
   const [currentIntent, setCurrentIntent] = useState<Intent | null>(null);
   const [currentSeed, setCurrentSeed] = useState<number | null>(null);
-  const [versions, setVersions] = useState<BuildResult[]>([]);
+  const [versions, setVersions] = useState<(BuildResult & {snapshot: Intent | null})[]>([]);
+  const pendingRequest = useRef("");
   const [versionIndex, setVersionIndex] = useState(0);
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
   const [chatId, setChatId] = useState<string | null>(null);
@@ -333,6 +338,41 @@ function App() {
     onFinal: (finalText) => submitRef.current(finalText),
   });
 
+  const wf = useWorkflow(workflowMode, currentIntent, currentSeed, run => {
+    speak(run.question || `Workflow ${run.status}. ${run.done} of ${run.total} cases.`);
+    if (run.question && supported) {
+      clarifyingTimer.current = window.setTimeout(() => {
+        clarifyingTimer.current = null;
+        start();
+      }, CLARIFYING_MIC_DELAY_MS);
+    }
+  });
+  const result = workflowMode ? wf.detail?.build ?? null : single;
+  const canRepeat = !!wf.run?.plan?.series?.length && !wf.run.question;
+  const hideViewer = workflowMode && !result;
+  useEffect(() => {
+    setCopied(false);
+  }, [result?.job_id]);
+
+  function focusCommand() {
+    inputRef.current?.focus();
+  }
+
+  function resetTransient() {
+    if (clarifyingTimer.current !== null) window.clearTimeout(clarifyingTimer.current);
+    setError(null);
+    setClarifying(null);
+    setRawOpen(false);
+    setCopied(false);
+    focusCommand();
+  }
+
+  function openWorkflow(id: string) {
+    resetTransient();
+    setWorkflowText('');
+    wf.open(id);
+  }
+
   // --- Chat transcript --------------------------------------------------------
   const pushTranscript = useCallback((role: TranscriptLine['role'], line: string) => {
     setTranscript((prev) => [...prev, { role, text: line }].slice(-MAX_TRANSCRIPT));
@@ -344,13 +384,8 @@ function App() {
   }, [transcript]);
 
   // --- Submit pipeline (Task 8: streamed, cancellable, with fallback) --------
-  // With an active chat (currentIntent set) a request is a refinement:
-  // /api/refine/stream refines and builds with live stage events. Without one
-  // it starts a new chat: /api/generate/stream builds while /api/interpret
-  // runs in parallel just to capture the intent for later refinements (the
-  // stream's done event carries only the BuildResult). If the stream fails,
-  // the same work is retried on the non-streaming endpoints while a timed
-  // simulated stage sequence keeps the HUD alive.
+  // The server echoes the exact intent and changes alongside a streamed
+  // result. Do not ask an LLM to independently infer the same request twice.
 
   /** Show, speak and (in voice mode) re-open the mic for a clarifying question. */
   const askClarifying = useCallback(
@@ -375,7 +410,7 @@ function App() {
       // Viewing an older version and refining drops the superseded branch
       // (standard undo/redo semantics); a fresh chat starts at v1.
       const branch = freshChat ? [] : versions.slice(0, versionIndex + 1);
-      const nextVersions = [...branch, built];
+      const nextVersions = [...branch, {...built, snapshot: intent}];
       setCurrentIntent(intent);
       setCurrentSeed(built.seed);
       setChatId(cid);
@@ -415,8 +450,13 @@ function App() {
 
   const submit = useCallback(
     async (raw: string) => {
-      const request = raw.trim();
-      if (!request || inFlightRef.current) return;
+      const reply = raw.trim();
+      if (!reply || inFlightRef.current) return;
+      const request = clarifying && pendingRequest.current
+        ? pendingRequest.current + '\nQuestion: ' + clarifying + '\nAnswer: ' + reply
+        : reply;
+      pendingRequest.current = request;
+      const seed = /\bre[- ]?roll\b/i.test(reply) ? undefined : currentSeed ?? undefined;
       inFlightRef.current = true;
       setError(null);
       setClarifying(null);
@@ -430,12 +470,15 @@ function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       setLoading(true);
-      pushTranscript('user', request);
+      pushTranscript('user', reply);
 
       // A frame's elapsed_ms is the time spent in the *previous* stage, so
       // attach it to the last checklist row before appending the new stage.
+      const completed: { intent?: Intent; changes?: string[]; error?: string } = {};
       const onStreamEvent = (event: StreamEvent) => {
         if (event.stage === 'done') {
+          completed.intent = event.intent;
+          completed.changes = event.changes;
           // 'done' carries the duration of writing_poscar.
           setBuildStages((prev) =>
             prev.length === 0
@@ -444,7 +487,10 @@ function App() {
           );
           return;
         }
-        if (event.stage === 'error') return;
+        if (event.stage === 'error') {
+          completed.error = event.error || 'The build failed.';
+          return;
+        }
         setBuildStage(event.stage);
         setBuildStages((prev) => {
           const rows =
@@ -456,51 +502,11 @@ function App() {
       };
 
       try {
-        let built: BuildResult;
-        let intent: Intent | null;
-        let freshChat = false;
-        if (currentIntent) {
-          // --- Refinement: streamed refine + build, with a parallel best-effort
-          // /api/refine call to capture the updated intent and change notes
-          // for the transcript (the stream carries only the BuildResult).
-          const [builtResult, refined] = await Promise.all([
-            refineStream(
-              request,
-              currentIntent,
-              currentSeed ?? undefined,
-              onStreamEvent,
-              controller.signal,
-            ),
-            refine(request, currentIntent, currentSeed ?? undefined, controller.signal).catch(
-              () => null,
-            ),
-          ]);
-          if (refined && refined.clarifying_question) {
-            // The refinement could not be applied (different material,
-            // unparseable request…). Ask instead of building; the chat stays
-            // active so the user can rephrase.
-            askClarifying(refined.clarifying_question);
-            return;
-          }
-          intent = refined ? refined.intent : null;
-          for (const change of refined?.changes ?? []) pushTranscript('note', `▸ ${change}`);
-          built = builtResult;
-        } else {
-          // --- Fresh chat: streamed generate + parallel intent capture ---
-          freshChat = true;
-          const [builtResult, interpretation] = await Promise.all([
-            generateStream(request, undefined, onStreamEvent, controller.signal),
-            // Best effort only: if it fails, the chat simply stays intent-less
-            // and the next request starts another fresh generate.
-            interpret(request, controller.signal).catch(() => null),
-          ]);
-          built = builtResult;
-          intent =
-            interpretation && interpretation.clarifying_question === null
-              ? interpretation.intent
-              : null;
-        }
-        applyBuild(built, intent, request, freshChat);
+        const built = currentIntent
+          ? await refineStream(request, currentIntent, seed, onStreamEvent, controller.signal)
+          : await generateStream(request, undefined, onStreamEvent, controller.signal);
+        for (const change of completed.changes ?? []) pushTranscript('note', `▸ ${change}`);
+        applyBuild(built, completed.intent ?? null, request, !currentIntent);
         return;
       } catch (streamErr) {
         if (isAbortError(streamErr)) {
@@ -514,6 +520,11 @@ function App() {
         if (question) {
           // Ambiguity arrives as a stream `error` frame — ask, don't fall back.
           askClarifying(question);
+          return;
+        }
+        if (completed.error) {
+          setError(completed.error);
+          pushTranscript('jarvis', `Build failed: ${completed.error}`);
           return;
         }
         // --- Task 8 fallback: the stream failed (endpoint missing, proxy
@@ -545,7 +556,7 @@ function App() {
             const refined = await refine(
               request,
               currentIntent,
-              currentSeed ?? undefined,
+              seed,
               controller.signal,
             );
             if (refined.clarifying_question) {
@@ -555,18 +566,16 @@ function App() {
             intent = refined.intent;
             for (const change of refined.changes) pushTranscript('note', `▸ ${change}`);
             // Reuse the session seed so random choices stay reproducible.
-            built = await build(intent, currentSeed ?? undefined, controller.signal);
+            built = await build(intent, seed, controller.signal);
           } else {
             freshChat = true;
-            const [builtResult, interpretation] = await Promise.all([
-              generate(request, undefined, controller.signal),
-              interpret(request, controller.signal).catch(() => null),
-            ]);
-            built = builtResult;
-            intent =
-              interpretation && interpretation.clarifying_question === null
-                ? interpretation.intent
-                : null;
+            const interpretation = await interpret(request, controller.signal);
+            if (interpretation.clarifying_question) {
+              askClarifying(interpretation.clarifying_question);
+              return;
+            }
+            intent = interpretation.intent;
+            built = await build(intent, undefined, controller.signal);
           }
           applyBuild(built, intent, request, freshChat);
         } catch (err) {
@@ -588,14 +597,23 @@ function App() {
         inputRef.current?.focus();
       }
     },
-    [applyBuild, askClarifying, currentIntent, currentSeed, pushTranscript],
+    [applyBuild, askClarifying, clarifying, currentIntent, currentSeed, pushTranscript],
   );
-  submitRef.current = submit;
+  const runCommand = (value: string) => {
+    if (!workflowMode) return submit(value);
+    if (inputRef.current?.form?.reportValidity() === false) return;
+    const request = value.trim() || (wf.inputs.length ? 'use uploads' : canRepeat ? 'repeat plan' : '');
+    void wf.submit(request, () => {
+      setWorkflowText('');
+      resetTransient();
+    });
+  };
+  submitRef.current = runCommand;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (listening) stop();
-    void submit(text);
+    runCommand(text);
   };
 
   // --- History ---------------------------------------------------------------
@@ -610,7 +628,7 @@ function App() {
       const chatVersions = history
         .filter((h) => h.chatId === entry.chatId)
         .reverse()
-        .map((h) => h.result);
+        .map((h) => ({...h.result, snapshot: h.intent}));
       const idx = chatVersions.findIndex((v) => v.job_id === jobId);
       setSelectedJobId(jobId);
       setResult(entry.result);
@@ -660,13 +678,15 @@ function App() {
       if (index < 0 || index >= versions.length) return;
       const version = versions[index];
       setVersionIndex(index);
+      setCurrentIntent(version.snapshot);
+      setCurrentSeed(version.seed);
       setResult(version);
       setAssumptions(version.assumptions);
       setSelectedJobId(version.job_id);
       setError(null);
       setClarifying(null);
     },
-    [versions],
+    [history, versions],
   );
 
   const undo = useCallback(() => {
@@ -678,7 +698,9 @@ function App() {
     if (!result || downloading) return;
     setDownloading(true);
     try {
-      const blob = await download(result.job_id);
+      const blob = workflowMode
+        ? new Blob([result.poscar], {type:'text/plain;charset=utf-8'})
+        : await download(result.job_id);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -718,7 +740,7 @@ function App() {
 
   // --- Derived ------------------------------------------------------------------
   const ringScale = 1 + Math.max(0, Math.min(1, level)) * 0.9;
-  const status = loading
+  const status = workflowMode ? (wf.sendingLabel || wf.run?.status || 'Idle') : loading
     ? buildStage
       ? `BUILDING · ${stageLabel(buildStage).toUpperCase()}`
       : 'BUILDING…'
@@ -734,39 +756,48 @@ function App() {
       {/* ------------------------------------------------------------------ */}
       {/* Header                                                              */}
       {/* ------------------------------------------------------------------ */}
-      <header className="relative z-10 flex items-center justify-between gap-4 border-b border-neutral-800 bg-neutral-950/70 px-4 py-3 backdrop-blur lg:px-6">
+      <header className="relative z-10 flex flex-wrap items-center justify-between gap-2 border-b border-neutral-800 bg-neutral-950/70 px-4 py-3 backdrop-blur lg:px-6">
         <h1 className="font-mono text-lg font-bold tracking-[0.2em] text-cyan-400 drop-shadow-[0_0_10px_rgba(34,211,238,0.5)]">
           POSCAR<span className="text-neutral-500">·</span>JARVIS
         </h1>
-        <p className="hidden font-mono text-[11px] uppercase tracking-[0.3em] text-neutral-600 md:block">
-          materials · on · demand
-        </p>
-        <div className="flex items-center gap-3">
+        <nav aria-label="Workspace" className="order-3 flex w-full rounded-md border border-neutral-800 bg-neutral-900/60 p-0.5 sm:order-none sm:w-auto">
+          {['Builder','Workflow'].map((label, index) => (
+            <button key={label} type="button" aria-pressed={workflowMode === (index === 1)}
+              disabled={loading || listening || !!wf.sendingLabel}
+              onClick={() => { resetTransient(); setWorkflowMode(index === 1); }}
+              className={`flex-1 rounded px-4 py-1.5 font-mono text-xs transition-colors disabled:opacity-60 ${workflowMode === (index === 1)
+                ? 'bg-cyan-400/10 text-cyan-200 ring-1 ring-cyan-400/40' : 'text-neutral-400 hover:text-white'}`}>
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
-            onClick={startNewChat}
-            disabled={!chatId && versions.length === 0 && transcript.length === 0}
-            title="Start a new chat — keeps the build history"
+            onClick={() => workflowMode ? openWorkflow('') : startNewChat()}
+            disabled={workflowMode ? !wf.id || wf.pending : !chatId && versions.length === 0 && transcript.length === 0}
+            title={workflowMode ? 'Start a fresh workflow' : 'Start a new chat — keeps the build history'}
             className="flex shrink-0 items-center gap-1.5 rounded border border-cyan-400/60 bg-cyan-400/10 px-3 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.2em] text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.18)] transition-colors hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:border-neutral-700 disabled:bg-neutral-900/60 disabled:text-neutral-500 disabled:shadow-none"
           >
             <NewChatIcon className="h-3.5 w-3.5" />
-            NEW CHAT
+            {workflowMode ? 'NEW RUN' : 'NEW CHAT'}
           </button>
           <p
-            className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.25em] text-neutral-400"
+            className="hidden max-w-80 items-center gap-2 truncate font-mono text-[11px] uppercase tracking-[0.15em] text-neutral-400 xl:flex"
+            title={status}
             aria-live="polite"
           >
             <span
               aria-hidden="true"
-              className={`h-2 w-2 rounded-full ${
-                loading
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                loading || (workflowMode && wf.locked)
                   ? 'animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]'
                   : result
                     ? 'bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.8)]'
                     : 'bg-neutral-600'
               }`}
             />
-            {status}
+            <span className="truncate">{status}</span>
           </p>
         </div>
       </header>
@@ -776,6 +807,9 @@ function App() {
       {/* ------------------------------------------------------------------ */}
       <div className="relative z-10 flex min-h-0 flex-1 flex-col lg:flex-row">
         {/* Left: session history (stacks below the viewer on narrow screens) */}
+        {workflowMode ? (
+          <WorkflowSidebar key={wf.id} w={wf} baseFormula={currentIntent ? single?.formula : undefined} open={openWorkflow} />
+        ) : (
         <div className="order-2 h-44 shrink-0 border-b border-neutral-800 lg:order-1 lg:h-auto lg:w-64 lg:min-h-0 lg:border-b-0 lg:border-r">
           <HistoryPanel
             entries={history}
@@ -784,11 +818,32 @@ function App() {
             onClear={clearHistory}
           />
         </div>
+        )}
 
         {/* Center: viewer + banners + command bar */}
         <main className="order-1 flex min-w-0 flex-1 flex-col lg:order-2">
-          <div className="relative h-[55vh] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1">
+          <div className={`relative shrink-0 lg:h-auto lg:min-h-0 lg:flex-1 ${workflowMode && !wf.id ? 'min-h-[35vh] lg:min-h-0' : 'h-[55vh]'}`}>
+            {workflowMode && !wf.id ? <WorkflowStart w={wf} fill={request => {
+              setWorkflowText(request);
+              focusCommand();
+            }}/> : <>
+            {hideViewer && (
+              <div className="absolute inset-0 flex items-center justify-center px-6">
+                <div className="max-w-md space-y-3 text-center">
+                  <div className="font-mono text-xs uppercase tracking-widest text-cyan-300">
+                    {wf.current?.formula ?? wf.run?.stage ?? (wf.connection ? 'Connection lost' : 'Loading workflow…')}
+                  </div>
+                  <p className="max-h-48 overflow-auto whitespace-pre-wrap break-words text-sm leading-relaxed text-neutral-300">
+                    {wf.run?.question || (wf.previewError || wf.connection ? 'Retry the connection below.'
+                      : wf.current ? 'Loading structure…' : wf.running || wf.pending
+                      ? 'Previews appear as soon as the first case passes validation.'
+                      : 'Check the run notes and revise the request below.')}
+                  </p>
+                </div>
+              </div>
+            )}
             <Viewer3D
+              className={hideViewer ? 'invisible' : ''}
               cif={result?.cif ?? null}
               formula={result?.formula ?? null}
               loading={loading}
@@ -797,7 +852,7 @@ function App() {
             />
 
             {/* Top-right floating actions */}
-            <div className="absolute right-3 top-3 z-10 flex flex-col items-end gap-2">
+            <div className={`absolute right-3 top-12 z-10 ${hideViewer ? 'hidden' : 'flex'} flex-col items-end gap-2 sm:top-3 lg:top-12 xl:top-3`}>
               <button
                 type="button"
                 onClick={() => void handleDownload()}
@@ -832,7 +887,10 @@ function App() {
                 </button>
               </div>
             </div>
+            </>}
           </div>
+
+          {workflowMode && <WorkflowBar w={wf}/>}
 
           {/* Banners: clarifying question + error, terminal-style */}
           {(clarifying || error) && (
@@ -881,7 +939,7 @@ function App() {
           )}
 
           {/* Session strip: version chips + undo (Task 6) */}
-          {versions.length > 0 && (
+          {!workflowMode && versions.length > 0 && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-neutral-800 bg-neutral-950/60 px-4 py-2">
               <span
                 aria-hidden="true"
@@ -928,7 +986,7 @@ function App() {
           )}
 
           {/* Chat transcript: the last few user/JARVIS exchanges */}
-          {transcript.length > 0 && (
+          {!workflowMode && transcript.length > 0 && (
             <div
               role="log"
               aria-label="Chat transcript"
@@ -963,10 +1021,10 @@ function App() {
 
           {/* Command bar */}
           <div className="border-t border-neutral-800 bg-neutral-950/80 px-4 py-3 backdrop-blur">
-            <form onSubmit={handleSubmit} className="flex items-center gap-3">
+            <form id="command-bar" onSubmit={handleSubmit} className="flex flex-wrap items-center gap-2 xl:gap-3">
               <span
                 aria-hidden="true"
-                className="hidden shrink-0 font-mono text-sm text-cyan-500/80 md:block"
+                className="hidden shrink-0 font-mono text-sm text-cyan-500/80 md:block lg:hidden xl:block"
               >
                 jarvis&nbsp;❯
               </span>
@@ -974,24 +1032,34 @@ function App() {
                 ref={inputRef}
                 type="text"
                 value={listening ? interim || text : text}
-                onChange={(e) => setText(e.target.value)}
+                onChange={(e) => (workflowMode ? setWorkflowText : setText)(e.target.value)}
                 readOnly={listening}
                 placeholder={
                   listening
                     ? 'Listening…'
+                    : workflowMode
+                      ? wf.inputs.length ? 'Run uploads or describe changes…'
+                      : canRepeat ? 'Describe changes or rerun the same plan…'
+                      : wf.run ? 'Refine the batch or answer a question…'
+                      : 'Describe a batch of materials…'
                     : currentIntent
                       ? 'refine it — e.g. "make it 4x4x1" or "add a sulfur vacancy"'
                       : 'e.g. a 3×3×1 supercell of anatase TiO2 with one oxygen vacancy'
                 }
-                aria-label="Structure request"
+                aria-label={workflowMode ? 'Workflow request' : 'Structure request'}
                 autoFocus
-                className={`min-w-0 flex-1 rounded-full border bg-neutral-900/60 px-4 py-2.5 font-mono text-sm outline-none transition-colors placeholder:text-neutral-600 ${
+                className={`min-w-0 basis-full rounded-full border bg-neutral-900/60 sm:flex-1 lg:basis-full xl:basis-auto px-4 py-2.5 font-mono text-sm outline-none transition-colors placeholder:text-neutral-600 ${
                   listening
                     ? 'border-cyan-400/70 text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.25)]'
                     : 'border-neutral-700 text-neutral-100 focus:border-cyan-400/70 focus:shadow-[0_0_14px_rgba(34,211,238,0.15)]'
                 }`}
               />
-              {loading ? (
+              {workflowMode && wf.running ? (
+                <button type="button" disabled={wf.pending} onClick={() => void wf.cancel()}
+                  className="rounded-full border border-amber-400/60 bg-amber-400/10 px-4 py-2.5 font-mono text-xs uppercase text-amber-200">
+                  Cancel
+                </button>
+              ) : loading ? (
                 <button
                   type="button"
                   onClick={cancelBuild}
@@ -1004,10 +1072,12 @@ function App() {
               ) : (
                 <button
                   type="submit"
-                  disabled={!text.trim()}
+                  disabled={workflowMode ? !wf.config || wf.locked || !!wf.connection ||
+                    (!text.trim() && !wf.inputs.length && !canRepeat) : !text.trim()}
                   className="shrink-0 rounded-full border border-cyan-400/60 bg-cyan-400/10 px-4 py-2.5 font-mono text-xs font-semibold uppercase tracking-widest text-cyan-200 transition-colors hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:border-neutral-700 disabled:bg-neutral-900/60 disabled:text-neutral-500"
                 >
-                  Build
+                  {!workflowMode ? 'Build' : wf.pending ? 'Wait' :
+                    canRepeat && !text.trim() ? 'Rerun' : wf.run ? 'Revise' : 'Run'}
                 </button>
               )}
               <button
@@ -1070,7 +1140,7 @@ function App() {
                 <>
                   hold <span className="text-neutral-400">SPACE</span> or click the mic — it
                   submits after 1.2 s of silence · press{' '}
-                  <span className="text-neutral-400">ENTER</span> to build
+                  <span className="text-neutral-400">ENTER</span> to {workflowMode ? 'run' : 'build'}
                 </>
               ) : (
                 <>voice input unavailable in this browser — type commands and press ENTER</>
@@ -1080,6 +1150,9 @@ function App() {
         </main>
 
         {/* Right: analysis readout (stacks at the bottom on narrow screens) */}
+        {workflowMode ? <div className="order-3 lg:flex lg:min-h-0 lg:shrink-0">
+          <WorkflowInspector key={wf.id} w={wf} />
+        </div> : (
         <div className="order-3 h-80 shrink-0 border-t border-neutral-800 lg:h-auto lg:w-80 lg:min-h-0 lg:border-t-0 lg:border-l">
           <AnalysisPanel
             result={result ? { ...result, assumptions } : null}
@@ -1087,6 +1160,7 @@ function App() {
             onAssumptionsChange={setAssumptions}
           />
         </div>
+        )}
       </div>
 
       {/* Raw POSCAR drawer */}

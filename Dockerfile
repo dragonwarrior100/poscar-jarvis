@@ -1,8 +1,10 @@
-# ---- Stage 1: build the frontend (optional in early phases) ----
+# ---- Stage 1: build the frontend ----
 FROM node:20-slim AS web
 WORKDIR /web
+COPY frontend/package*.json ./
+RUN npm ci
 COPY frontend/ ./
-RUN if [ -f package.json ]; then npm install && npm run build; else mkdir -p dist; fi
+RUN npm run build
 
 # ---- Stage 2: Python runtime ----
 FROM python:3.12-slim
@@ -13,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 COPY backend/pyproject.toml ./
 RUN pip install --no-cache-dir .
 COPY backend/app ./app
+COPY scripts/jarvis_stage.py ./scripts/jarvis_stage.py
 COPY --from=web /web/dist ./app/static
 RUN useradd -m appuser
 USER appuser

@@ -33,7 +33,7 @@ Failure modes
   2 retries with backoff on 429/5xx and network errors; exhausted -> ``LLMError``
   with the last HTTP status.
 * Unsupported ``response_format``: detected on the first 400 mentioning it,
-  retried once without the field and remembered for the process.
+  retried once without the field and remembered for this model.
 * Unsupported ``reasoning_effort``: same detect-on-400, retry-without, remember
   fallback as ``response_format``.
 * Output that is not JSON, or JSON that fails Intent validation after 2 feedback
@@ -75,12 +75,9 @@ _MAX_INTERPRET_ATTEMPTS = 3
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
-#: None = unconfirmed; True/False once a 400 (or success) settles whether the
-#: server accepts OpenAI-style ``response_format``.
-_response_format_supported: Optional[bool] = None
-
-#: Same probe pattern for the optional ``reasoning_effort`` request field.
-_reasoning_effort_supported: Optional[bool] = None
+# Capabilities vary across Voyager endpoints and planner/research models.
+_unsupported_json: set[tuple[str,str]] = set()
+_unsupported_effort: set[tuple[str,str]] = set()
 
 _prompt_cache: dict[str, str] = {}
 
@@ -138,28 +135,30 @@ def _chat_completion(
     want_json: bool,
     allow_transport_retries: bool = True,
     reasoning_effort: str | None = None,
+    model: str | None = None,
 ) -> str:
     """POST one chat completion, return the assistant content text.
 
     Retries 429/5xx and network errors up to :data:`_TRANSPORT_RETRIES` times
     with backoff. Timeouts are NOT retried: they raise ``LLMError`` immediately.
     A 400 that mentions ``response_format`` disables JSON mode for
-    the process and retries once immediately (not counted as a transport retry);
+    this model and retries once immediately (not counted as a transport retry);
     ``reasoning_effort`` gets the same treatment. It is only sent when set.
 
     Every attempt is logged with model, elapsed seconds and attempt number.
     """
-    global _response_format_supported, _reasoning_effort_supported
+    selected_model = model or VOYAGER_MODEL
     url = VOYAGER_BASE_URL.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
-        "model": VOYAGER_MODEL,
+        "model": selected_model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
-    if want_json and _response_format_supported is not False:
+    key = (url, selected_model)
+    if want_json and key not in _unsupported_json:
         payload["response_format"] = {"type": "json_object"}
-    if reasoning_effort is not None and _reasoning_effort_supported is not False:
+    if reasoning_effort is not None and key not in _unsupported_effort:
         payload["reasoning_effort"] = reasoning_effort
 
     transport_attempts = _TRANSPORT_RETRIES + 1 if allow_transport_retries else 1
@@ -176,27 +175,23 @@ def _chat_completion(
             elapsed = time.monotonic() - start
             log.warning(
                 "voyager attempt %d timed out after %.3f s (model=%s): %s",
-                attempt + 1, elapsed, VOYAGER_MODEL, exc,
+                attempt + 1, elapsed, selected_model, type(exc).__name__,
             )
             raise LLMError(
                 f"voyager timed out after {elapsed:.1f} s "
-                f"(model={VOYAGER_MODEL}, timeout={_TIMEOUT_S} s)"
+                f"(model={selected_model}, timeout={_TIMEOUT_S} s)"
             ) from exc
         except httpx.HTTPError as exc:
             elapsed = time.monotonic() - start
-            last_status, last_error = None, f"network error: {exc}"
+            last_status, last_error = None, f"network error: {type(exc).__name__}"
             log.warning(
                 "voyager attempt %d failed after %.3f s (model=%s): %s",
-                attempt + 1, elapsed, VOYAGER_MODEL, last_error,
+                attempt + 1, elapsed, selected_model, last_error,
             )
             continue
 
         if response.status_code == 200:
             elapsed = time.monotonic() - start
-            if want_json and _response_format_supported is None:
-                _response_format_supported = True
-            if reasoning_effort is not None and _reasoning_effort_supported is None:
-                _reasoning_effort_supported = True
             try:
                 content = response.json()["choices"][0]["message"]["content"]
             except (ValueError, KeyError, IndexError, TypeError) as exc:
@@ -207,41 +202,43 @@ def _chat_completion(
                 raise LLMError("voyager returned an empty message")
             log.info(
                 "voyager attempt %d took %.3f seconds (model=%s)",
-                attempt + 1, elapsed, VOYAGER_MODEL,
+                attempt + 1, elapsed, selected_model,
             )
             return content
 
-        last_status, last_error = response.status_code, response.text[:500]
+        last_status, last_error = response.status_code, "request rejected by upstream"
         if (
             response.status_code == 400
             and "response_format" in response.text
             and want_json
-            and _response_format_supported is not False
+            and "response_format" in payload
         ):
-            _response_format_supported = False
-            log.info("voyager does not support response_format; disabled for this process")
+            _unsupported_json.add(key)
+            log.info("voyager does not support response_format; disabled for this model")
             return _chat_completion(
                 messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 want_json=False,
                 allow_transport_retries=allow_transport_retries,
+                model=selected_model,
                 reasoning_effort=reasoning_effort,
             )
         if (
             response.status_code == 400
             and "reasoning_effort" in response.text
             and reasoning_effort is not None
-            and _reasoning_effort_supported is not False
+            and "reasoning_effort" in payload
         ):
-            _reasoning_effort_supported = False
-            log.info("voyager does not support reasoning_effort; disabled for this process")
+            _unsupported_effort.add(key)
+            log.info("voyager does not support reasoning_effort; disabled for this model")
             return _chat_completion(
                 messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 want_json=want_json,
                 allow_transport_retries=allow_transport_retries,
+                model=selected_model,
                 reasoning_effort=None,
             )
         if response.status_code not in _RETRY_STATUS:
@@ -249,7 +246,7 @@ def _chat_completion(
         elapsed = time.monotonic() - start
         log.warning(
             "voyager attempt %d took %.3f seconds (model=%s), got HTTP %d; retrying",
-            attempt + 1, elapsed, VOYAGER_MODEL, response.status_code,
+            attempt + 1, elapsed, selected_model, response.status_code,
         )
     raise LLMError(
         f"voyager unreachable after {transport_attempts} attempts "
@@ -278,7 +275,7 @@ def _extract_json(text: str) -> Any:
                 return json.loads(cleaned[start : end + 1])
             except json.JSONDecodeError:
                 pass
-    raise LLMError(f"model output is not valid JSON: {text[:300]!r}")
+    raise LLMError("model output is not valid JSON")
 
 
 # --------------------------------------------------------------------------------------

@@ -183,6 +183,9 @@ export interface StreamEvent {
   elapsed_ms: number;
   /** Present on the terminal `done` frame. */
   result?: BuildResult;
+  /** Use the exact intent that produced the displayed structure. */
+  intent?: Intent;
+  changes?: string[];
   /** Present on the terminal `error` frame. */
   error?: string;
 }

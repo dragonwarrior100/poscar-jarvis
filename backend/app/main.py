@@ -15,16 +15,16 @@ import queue
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, Callable
 
 from fastapi import FastAPI, HTTPException, Path as PathParam, Query as QueryParam
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from app import builder, llm, mp_client, storage, validate
+from app import builder, llm, mp_client, storage, validate, workflows
 from app.intent import (
     BoxMoleculeOp,
     Intent,
@@ -51,6 +51,9 @@ app = FastAPI(
     version="0.1.0",
     description=f"Natural language to validated VASP POSCAR. Wire contract v{API_VERSION}.",
 )
+
+app.include_router(workflows.router)
+_DOWNLOAD_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="download")
 
 DEV_MOCK = os.getenv("DEV_MOCK") == "1"
 
@@ -536,12 +539,12 @@ def refine(body: RefineRequest) -> RefineResponse:
 
 
 def _streamed_build(
-    get_intent: Callable[[], Intent | IntentV2], seed: int | None
+    get_intent: Callable[[], tuple[Intent | IntentV2, list[str]]], seed: int | None
 ) -> StreamingResponse:
     """Shared SSE pipeline for /api/generate/stream and /api/refine/stream.
 
     ``get_intent`` runs the "interpreting" stage (``llm.interpret`` or
-    ``llm.refine``) and must return a buildable Intent or raise. The pipeline
+    ``llm.refine``) and returns the intent and changes or raises. The pipeline
     then builds with ``builder.build(..., progress=emit)`` so the builder's
     stage callbacks stream in real time, and finishes with
     ``_make_build_result`` behind a "writing_poscar" event.
@@ -572,7 +575,7 @@ def _streamed_build(
     def worker() -> None:
         try:
             emit("interpreting")
-            intent = get_intent()
+            intent, changes = get_intent()
             if intent.clarifying_question is not None:
                 emit(
                     "error",
@@ -582,7 +585,8 @@ def _streamed_build(
             out = builder.build(intent, seed=seed, progress=emit)
             emit("writing_poscar")
             result = _make_build_result(intent, out, out.seed)
-            emit("done", result=result.model_dump(mode="json"))
+            emit("done", result=result.model_dump(mode="json"),
+                 intent=intent.model_dump(mode="json"), changes=changes)
         except HTTPException as exc:
             emit("error", error=str(exc.detail))
         except Exception as exc:  # noqa: BLE001 - the stream must report, never hang
@@ -615,8 +619,8 @@ def generate_stream(body: GenerateRequest) -> StreamingResponse:
     full BuildResult) or error. Accepts the same body as /api/generate.
     """
 
-    def get_intent() -> Intent:
-        return llm.interpret(body.text)
+    def get_intent() -> tuple[Intent, list[str]]:
+        return llm.interpret(body.text), []
 
     return _streamed_build(get_intent, body.seed)
 
@@ -635,9 +639,8 @@ def refine_stream(body: RefineRequest) -> StreamingResponse:
     build exactly as in /api/build.
     """
 
-    def get_intent() -> Intent | IntentV2:
-        intent, _changes = llm.refine(body.text, body.previous_intent)
-        return intent
+    def get_intent() -> tuple[Intent | IntentV2, list[str]]:
+        return llm.refine(body.text, body.previous_intent)
 
     return _streamed_build(get_intent, body.seed)
 
@@ -701,7 +704,7 @@ async def download(
         """
         try:
             return await asyncio.wait_for(
-                run_in_threadpool(storage.get, key), timeout=_DOWNLOAD_TIMEOUT_S
+                asyncio.get_running_loop().run_in_executor(_DOWNLOAD_POOL, storage.get, key), timeout=_DOWNLOAD_TIMEOUT_S
             )
         except (asyncio.TimeoutError, storage.StorageTimeout):
             log.warning("storage read timed out after %.1fs", _DOWNLOAD_TIMEOUT_S)
