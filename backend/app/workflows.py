@@ -659,8 +659,8 @@ def start(req: Request) -> dict:
     return _start(req)
 
 
-@router.get("/status")
 @router.get("/{uid}")
+@router.get("/status")
 def status(uid: ID) -> dict:
     path = ROOT / uid / "status.json"
     state = _load(path)
