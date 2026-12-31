@@ -112,6 +112,10 @@ export function busy(run: Run | null) {
   return run?.status === 'queued' || run?.status === 'running';
 }
 
+class WorkflowHttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -125,7 +129,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       throw new Error(detail.slice(0, 4).map(item =>
         [item.loc?.slice(1).join('.'), item.msg].filter(Boolean).join(' · ')).join('\n'));
     }
-    throw new Error(typeof detail === 'string' ? detail : 'Request failed (HTTP ' + res.status + ')');
+    throw new WorkflowHttpError(res.status, typeof detail === 'string' ? detail : 'Request failed (HTTP ' + res.status + ')');
   }
   return res.status === 204 ? undefined as T : res.json();
 }
@@ -203,7 +207,7 @@ export function useWorkflow(
     let timer = 0;
     async function poll() {
       try {
-        const data = await request<Run>(path(id), {signal: ac.signal});
+        const data = await request<Run>(API + '/status?uid=' + encodeURIComponent(id), {signal: ac.signal});
         if (ac.signal.aborted) return;
         setRun(data);
         if (hydrated.current !== id && !busy(data)) {
@@ -222,6 +226,11 @@ export function useWorkflow(
         }
       } catch (err) {
         if (ac.signal.aborted) return;
+        if (err instanceof WorkflowHttpError && err.status === 404) {
+          setRun(previous => previous ? {...previous, status: 'failed', stage: 'Run unavailable'} : null);
+          setConnection('This run could not be found. If the pod restarted, check Studio for an existing job before starting a new run.');
+          return;
+        }
         setConnection(message(err));
         timer = window.setTimeout(poll, 6000);
       }

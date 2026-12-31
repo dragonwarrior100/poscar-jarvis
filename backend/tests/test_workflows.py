@@ -144,6 +144,7 @@ def test_sweep_refine_reproduce_and_reuse_parent(
     revised = wait(second)
     assert revised["seed"] == 37 and revised["total"] == 15 and revised["staged"] == 11
     assert client.get(first).json() == s
+    assert client.get(API + "/status", params={"uid": s["id"]}).json() == s
     assert (
         workflow_ai.plan(
             "repeat plan", None, Plan.model_validate(s["plan"]), [], None, False
@@ -327,6 +328,9 @@ def test_limits() -> None:
 def test_studio_http_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     job = "0123456789abcdef"
     posts = []
+    updates = []
+    polls = iter([{'state': 'running', 'progress': {'stage': 'Relaxing', 'step': 0, 'max_force': 0.21}}, {'state': 'complete'}])
+    monkeypatch.setattr(gaudi.time, 'sleep', lambda _: None)
 
     def service(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/":
@@ -338,7 +342,7 @@ def test_studio_http_contract(monkeypatch: pytest.MonkeyPatch) -> None:
             posts.append(body)
             return httpx.Response(202, json={"id": job})
         if req.url.path == "/runs/" + job:
-            return httpx.Response(200, json={"state": "complete"})
+            return httpx.Response(200, json=next(polls))
         assert req.url.path == "/runs/" + job + "/download"
         return httpx.Response(200, content=b"ZIP")
 
@@ -353,12 +357,14 @@ def test_studio_http_contract(monkeypatch: pytest.MonkeyPatch) -> None:
         gaudi.run(
             {"c0001": {"poscar": RAW, "family": "a"}},
             OPTIONS,
-            lambda *_: None,
+            lambda stage, _: updates.append(stage),
             lambda: None,
         )
         == b"ZIP"
     )
     assert len(posts) == 1
+    assert any("FIRE 0/1000" in stage and "0.21 eV/Å" in stage for stage in updates)
+    assert "downloading results" in updates[-1]
 
 
 def test_top_layer_anchor_and_frozen_atoms() -> None:

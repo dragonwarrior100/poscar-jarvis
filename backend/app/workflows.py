@@ -659,6 +659,7 @@ def start(req: Request) -> dict:
     return _start(req)
 
 
+@router.get("/status")
 @router.get("/{uid}")
 def status(uid: ID) -> dict:
     path = ROOT / uid / "status.json"

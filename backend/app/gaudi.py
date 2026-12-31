@@ -99,14 +99,27 @@ def run(
                 time.sleep(3)
                 continue
             if state.get("state") == "complete":
+                notify(f"Gaudi · {len(cases)}/{len(cases)} processed · downloading results", job)
                 break
             if state.get("state") != "running":
                 raise ValueError(f"Studio run {job} failed. Inspect the Studio log.")
             p = state.get("progress") or {}
-            notify(
-                f"Gaudi · {p.get('completed', p.get('done', 0))}/{len(cases)} · FIRE {p.get('step') or '…'}",
-                job,
-            )
+            completed = p.get("completed", p.get("done", 0))
+            if type(completed) is not int:
+                completed = 0
+            completed = min(len(cases), max(0, completed))
+            parts = [f"Gaudi · {completed}/{len(cases)} processed"]
+            phase = p.get("stage")
+            if phase in ("Preparing", "Loading model", "Checking forces against CPU", "Relaxing"):
+                parts.append(phase)
+            step = p.get("step")
+            if type(step) is int and 0 <= step <= 1000:
+                parts.append(f"FIRE {step}/1000")
+            force = p.get("max_force")
+            if type(force) in (int, float) and 0 <= force < math.inf:
+                parts.append(f"Batch max force {force:.4g} eV/Å")
+            parts.append(f"Target {options['fmax']:g} eV/Å")
+            notify(" · ".join(parts), job)
             time.sleep(3)
         stop()
         result = bytearray()

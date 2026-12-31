@@ -73,6 +73,9 @@ const BASE_URL = '/api';
 async function checkResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const text = await res.text().catch(() => 'Unknown error');
+    if (/^\s*<(?:!doctype|html)\b/i.test(text)) {
+      throw new Error(`The web endpoint returned HTTP ${res.status} (${new URL(res.url, window.location.origin).pathname}). Check the Voyager app route.`);
+    }
     throw new Error(`HTTP ${res.status}: ${text}`);
   }
   return res.json() as Promise<T>;
@@ -224,6 +227,9 @@ async function consumeStream(
   });
   if (!res.ok) {
     const text = await res.text().catch(() => 'Unknown error');
+    if (/^\s*<(?:!doctype|html)\b/i.test(text)) {
+      throw new Error(`The web endpoint returned HTTP ${res.status} (${new URL(res.url, window.location.origin).pathname}). Check the Voyager app route.`);
+    }
     throw new Error(`HTTP ${res.status}: ${text}`);
   }
   if (!res.body) {
@@ -321,6 +327,9 @@ export async function download(jobId: string): Promise<Blob> {
   const res = await fetch(`${BASE_URL}/download/${encodeURIComponent(jobId)}`);
   if (!res.ok) {
     const text = await res.text().catch(() => 'Unknown error');
+    if (/^\s*<(?:!doctype|html)\b/i.test(text)) {
+      throw new Error(`The web endpoint returned HTTP ${res.status} (${new URL(res.url, window.location.origin).pathname}). Check the Voyager app route.`);
+    }
     throw new Error(`HTTP ${res.status}: ${text}`);
   }
   return res.blob();
