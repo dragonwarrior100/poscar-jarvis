@@ -15,6 +15,12 @@ from pymatgen.core.surface import SlabGenerator
 from app import geom, match, registry, stack, strain, validate
 from app.builder.cell_ops import _apply_supercell
 from app.builder.resolve import resolve_source
+from app.builder.terminations import (
+    cleavage_note,
+    select_slab,
+    termination_request,
+    verify_faces,
+)
 from app.intent import Component, IntentV2, Stack, SupercellOp
 
 _MATCH_SECONDS = 20.0
@@ -55,8 +61,10 @@ def _check_request(intent: IntentV2) -> tuple[Stack, list[Component], int]:
         for key in ("orientation", "site", "passivation"):
             if getattr(part, key) is not None:
                 raise ValueError(f"{part.id}: {key} is unsupported")
-        if part.termination not in (None, "auto"):
-            raise ValueError(f"{part.id}: only automatic cleavage is supported")
+        if termination_request(part.termination) and part.kind != "slab":
+            raise ValueError(
+                f"{part.id}: provide Miller indices and a slab to select a termination"
+            )
         if part.source.phase and part.source.kind != "registry":
             raise ValueError(
                 f"{part.id}: use a registry phase or pin a Materials Project ID"
@@ -81,17 +89,22 @@ def _check_request(intent: IntentV2) -> tuple[Stack, list[Component], int]:
 
 def _xy_frame(s: Structure) -> Structure:
     """Rigidly align a to x and the surface normal to z, leaving Cartesian bonds intact."""
-    a, b, c = s.lattice.matrix
+    # Layer extraction may return a left-handed basis. Flip a *translation*
+    # while retaining the original Cartesian positions and the exposed +c face.
+    basis = s.lattice.matrix.copy()
+    if np.linalg.det(basis) < 0:
+        basis[1] *= -1
+    a, b, c = basis
     x = a / np.linalg.norm(a)
     z = np.cross(a, b)
     z /= np.linalg.norm(z)
     frame = np.column_stack((x, np.cross(z, x), z))
-    lattice = s.lattice.matrix @ frame
+    lattice = basis @ frame
     # Discard the lateral component of the vacuum translation, not of site positions.
     lattice[2, :2] = 0
     lattice[:2, 2] = 0
     # Equivalent primitive hexagonal settings must agree for an untwisted search.
-    if np.isclose(s.lattice.gamma, 60, atol=1e-6, rtol=0) and np.isclose(
+    if np.isclose(Lattice(basis).gamma, 60, atol=1e-6, rtol=0) and np.isclose(
         s.lattice.a, s.lattice.b, atol=1e-6, rtol=0
     ):
         lattice[1] -= lattice[0]
@@ -103,7 +116,7 @@ def _xy_frame(s: Structure) -> Structure:
 
 
 def _cleave(s: Structure, part: Component, cap: int, notes: list[str]) -> Structure:
-    """Cut complete oriented repeats through the widest empty interval of the bulk."""
+    """Cut complete oriented repeats. Automatic cleavage uses the widest interval."""
     n = part.n_layers or 1
     generator = SlabGenerator(
         s.copy(),
@@ -122,24 +135,32 @@ def _cleave(s: Structure, part: Component, cap: int, notes: list[str]) -> Struct
     a, b = cell.lattice.matrix[:2]
     height = cell.volume / np.linalg.norm(np.cross(a, b))
     generator.min_slab_size = (n - 0.5) * height
-    planes = np.sort(cell.frac_coords[:, 2] % 1)
-    gaps = np.diff(planes, append=planes[0] + 1)
-    i = int(np.argmax(np.round(gaps, 10)))
-    shift = float((planes[i] + gaps[i] / 2) % 1)
-    slab = generator.get_slab(shift=shift)
+    request = termination_request(part.termination)
+    if request:
+        slab = select_slab(generator, request)
+    else:
+        planes = np.sort(cell.frac_coords[:, 2] % 1)
+        gaps = np.diff(planes, append=planes[0] + 1)
+        i = int(np.argmax(np.round(gaps, 10)))
+        shift = float((planes[i] + gaps[i] / 2) % 1)
+        slab = generator.get_slab(shift=shift)
     if len(slab) != n * len(cell):
         raise ValueError(f"{part.id}: unexpected oriented slab repeat count")
     aligned = _xy_frame(slab)
     notes.append(
         f"{part.id}: Miller {part.miller}, {len(slab) // len(cell)} oriented unit-cell "
         f"repeat(s), thickness {np.ptp(aligned.cart_coords[:, 2]):.3f} Å. "
-        f"Cleaved in the widest gap at fractional shift {shift:.6f}. "
-        "Check the unpassivated termination and converge slab thickness before DFT."
+        f"{cleavage_note(slab)}"
     )
     return aligned
 
 
-def _piece(part: Component, cap: int, notes: list[str]) -> Structure:
+def _piece(
+    part: Component,
+    cap: int,
+    notes: list[str],
+    uploads: dict[int, Structure] | None = None,
+) -> Structure:
     slab = part.kind == "slab"
     source = part.source
     n = part.n_layers or 1
@@ -166,7 +187,21 @@ def _piece(part: Component, cap: int, notes: list[str]) -> Structure:
         ):
             raise ValueError(f"{part.id}: unsupported registry sheet phase")
     cell = "conventional" if slab and source.kind != "registry" else "as_is"
-    s, mp_id, provenance = resolve_source(source, cell)
+    if source.kind == "upload":
+        index = int(source.value)
+        if not uploads or index not in uploads:
+            raise ValueError(f"{part.id}: attach POSCAR {index} in Workflow first")
+        s = uploads[index].copy()
+        if "selective_dynamics" in s.site_properties and not np.all(
+            s.site_properties["selective_dynamics"]
+        ):
+            raise ValueError(
+                f"{part.id}: use an unconstrained parent for cleavage or sheet extraction"
+            )
+        mp_id = None
+        provenance = [f"POSCAR {index} in its supplied lattice setting."]
+    else:
+        s, mp_id, provenance = resolve_source(source, cell)
     if not s.is_ordered:
         raise ValueError(f"{part.id}: resolve partial occupancies before stacking")
     notes.append(f"{part.id}: {source.value} from {mp_id or source.kind}.")
@@ -179,10 +214,10 @@ def _piece(part: Component, cap: int, notes: list[str]) -> Structure:
             raise ValueError(f"{part.id}: sheet repeats exceed the atom cap")
         if n > 1:
             sheets = {str(i): s for i in range(n)}
-            s = stack.assemble_stack(sheets, list(sheets))
-            notes.append(
-                f"{part.id}: registry sheets stacked AA at {stack.DEFAULT_GAP_A:g} Å."
-            )
+            sheet_thickness = np.ptp(s.cart_coords[:, 2])
+            s = stack.assemble_stack(sheets, list(sheets), layer_ids=frozenset(sheets))
+            spacing = (np.ptp(s.cart_coords[:, 2]) - n * sheet_thickness) / (n - 1)
+            notes.append(f"{part.id}: registry sheets stacked AA at {spacing:g} Å.")
     else:
         # A layered bulk may need more than one original period. Only extend
         # an unambiguous stacking axis, never repeat an existing vacuum gap.
@@ -222,7 +257,12 @@ def _shift(lower: Structure, upper: Structure, gap: float | str) -> list[float]:
     return list(max(product((i / 5 for i in range(5)), repeat=2), key=clearance))
 
 
-def _join(spec: Stack, tiles: dict[str, Structure], notes: list[str]) -> Structure:
+def _join(
+    spec: Stack,
+    tiles: dict[str, Structure],
+    notes: list[str],
+    layer_ids: frozenset[str],
+) -> Structure:
     overrides = {tuple(row.between): row for row in spec.interfaces}
     interfaces = []
     offset = np.zeros(2)
@@ -236,27 +276,49 @@ def _join(spec: Stack, tiles: dict[str, Structure], notes: list[str]) -> Structu
                 f"{lo}/{hi}: searched a 5×5 shift grid for geometric clearance "
                 f"at {stack.DEFAULT_GAP_A if gap == 'auto' else gap:g} Å, without energy ranking."
             )
+        if lo in layer_ids and hi in layer_ids and (row is None or gap == "auto"):
+            notes.append(
+                f"{lo}/{hi}: automatic spacing checks van der Waals distances "
+                "and keeps the sheets separate under the bond cutoff."
+            )
         # User shifts are relative to each lower sheet. assemble_stack takes absolute shifts.
         offset = (offset + shift) % 1
         interfaces.append(
-            {"between": [lo, hi], "gap_A": gap, "shift_frac": offset.tolist()}
+            {
+                "between": [lo, hi],
+                "gap_A": gap if row else None,
+                "shift_frac": offset.tolist(),
+            }
         )
         notes.append(
             f"{lo}/{hi}: relative fractional shift {shift} in the matched cell."
         )
-    return stack.assemble_stack(tiles, spec.order, interfaces, spec.vacuum_A)
+    return stack.assemble_stack(
+        tiles, spec.order, interfaces, spec.vacuum_A, layer_ids=layer_ids
+    )
 
 
 def assemble(
-    intent: IntentV2, progress: Callable[[str], None] | None = None
+    intent: IntentV2,
+    progress: Callable[[str], None] | None = None,
+    uploads: dict[int, Structure] | None = None,
 ) -> tuple[Structure, list[str], list[validate.Check]]:
     spec, parts, repeats = _check_request(intent)
     cap = min(spec.match.max_atoms, _MAX_ATOMS)
-    budget = cap // repeats
-    notes = []
+    exact = spec.match.exact_atoms
+    if exact is not None and (exact > cap or exact % repeats):
+        raise ValueError(
+            f"Exactly {exact} atoms conflicts with the {cap} atom cap or requested repeats"
+        )
+    budget = (exact or cap) // repeats
+    notes = list(intent.assumptions)
     if progress:
         progress("querying_materials_project")
-    pieces = [_piece(part, budget, notes) for part in parts]
+    pieces = [_piece(part, budget, notes, uploads) for part in parts]
+    if exact and sum(map(len, pieces)) > budget:
+        raise ValueError(
+            f"Requested tiles already need {sum(map(len, pieces)) * repeats} atoms, above the exact target of {exact}"
+        )
     if sum(map(len, pieces)) > budget:
         raise ValueError(f"Requested stack and repeats exceed the {cap} atom cap")
     free = spec.match.strain_on
@@ -272,11 +334,14 @@ def assemble(
         rigid=rigid,
         max_strain_pct=spec.match.max_strain_pct,
         max_atoms=budget,
+        exact_atoms=budget if exact else None,
         time_budget_s=_MATCH_SECONDS,
     )
     timed_out = time.monotonic() - start >= _MATCH_SECONDS
     if not result["found"]:
         reason = " Reached the matching time limit." if timed_out else ""
+        if exact:
+            reason += f" Required exactly {exact} atoms in the final cell."
         if candidate := result.get("candidate"):
             worst = max(r["max_abs_pct"] for r in candidate["reports"])
             reason += f" Best trial had {worst:.4f}% maximum principal strain."
@@ -317,14 +382,26 @@ def assemble(
             f"{len(tile)} atoms before final repeats, {'rigid' if rigid[i] else 'strain allowed'}. "
             f"Measured principal strains {e1:+.5f}% and {e2:+.5f}%."
         )
-    final = _join(spec, tiles, notes)
+    layer_ids = frozenset(part.id for part in parts if part.kind == "layer")
+    final = _join(spec, tiles, notes, layer_ids)
     for op in intent.operations:
         final = _apply_supercell(final, op)
         notes.append(f"Applied post-match supercell {op.scaling}.")
     if progress:
         progress("validating")
+    if exact and len(final) != exact:
+        raise ValueError(f"Expected exactly {exact} atoms, measured {len(final)}")
     labels = np.asarray(final.site_properties["component"])
     z = final.cart_coords[:, 2]
+    for part in parts:
+        request = termination_request(part.termination)
+        if request:
+            mask = labels == part.id
+            symbols = [final[i].specie.symbol for i in np.flatnonzero(mask)]
+            top, bottom = verify_faces(z[mask], symbols, request)
+            notes.append(
+                f"{part.id}: verified final top {top}, bottom {bottom} after stacking."
+            )
     for lower, upper in pairwise(spec.order):
         gap = z[labels == upper].min() - z[labels == lower].max()
         notes.append(f"Measured {lower}/{upper} plane-to-plane gap {gap:.4f} Å.")

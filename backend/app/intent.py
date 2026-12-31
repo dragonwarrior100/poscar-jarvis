@@ -76,7 +76,7 @@ Cell = Literal["conventional", "primitive", "as_is"]
 #: v1 source kinds plus the v2 kinds (SPEC_STRUCTURES_V2.md §4): ``registry`` is a
 #: material-registry entry id (backend/app/data/*.yaml), ``xyz`` is an uploaded or
 #: pasted xyz description. Neither needs kind-specific validation here.
-SourceKind = Literal["mp_id", "formula", "chemsys", "prototype", "molecule", "registry", "xyz"]
+SourceKind = Literal["mp_id", "formula", "chemsys", "prototype", "molecule", "registry", "xyz", "upload"]
 Selection = Literal["ground_state", "lowest_ehull_matching_hint", "exact_id"]
 
 #: mp-id shape accepted on the wire. The canonical value is lowercase
@@ -150,6 +150,17 @@ class Source(_Strict):
 
     @model_validator(mode="after")
     def _validate_kind(self) -> "Source":
+        if self.kind == "upload":
+            if not re.fullmatch(r"[1-9][0-9]{0,6}", self.value):
+                raise ValueError("Use a one-based POSCAR upload number")
+            if self.model_fields_set - {"kind", "value"} and any(
+                getattr(self, name) != field.default
+                for name, field in type(self).model_fields.items()
+                if name not in {"kind", "value"}
+            ):
+                raise ValueError("A POSCAR upload already specifies the crystal and phase")
+            return self
+
         # --- mp_id -------------------------------------------------------------------
         if self.kind == "mp_id":
             if not MP_ID_RE.fullmatch(self.value):
@@ -565,6 +576,7 @@ class MatchSpec(_Strict):
     max_strain_pct: float = Field(default=5.0, gt=0, le=50)
     #: §12: default cap 200 atoms, hard app cap 2000.
     max_atoms: int = Field(default=200, ge=1, le=2000)
+    exact_atoms: int | None = Field(default=None, ge=1, le=2000)
     #: Component ids that may be strained to force a match; checked at the root.
     strain_on: list[str] = Field(default_factory=list)
 

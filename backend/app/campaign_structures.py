@@ -175,7 +175,9 @@ def _stack(spec: Layers, seed: int) -> builder.BuildOutput:
         for i in range(len(pieces) - 1)
     ]
     return builder.BuildOutput(
-        stack.assemble_stack(layers, list(layers), specs, spec.vacuum),
+        stack.assemble_stack(
+            layers, list(layers), specs, spec.vacuum, layer_ids=frozenset(layers)
+        ),
         assumptions=notes,
     )
 
@@ -321,7 +323,17 @@ class Factory:
             elif spec.layers:
                 out = _stack(spec.layers, item.seed)
             else:
-                out = builder.build(spec.intent, seed=item.seed)
+                parents = {}
+                if isinstance(spec.intent, IntentV2):
+                    for component in spec.intent.components:
+                        if component.source.kind == "upload":
+                            number = int(component.source.value)
+                            if number > len(self.uploads):
+                                raise ValueError(
+                                    f"Missing uploaded parent POSCAR {number}"
+                                )
+                            parents[number] = parse_poscar(self.uploads[number - 1])
+                out = builder.build(spec.intent, seed=item.seed, uploads=parents)
                 sd = validate.selective_dynamics_array(
                     out.structure,
                     spec.intent.output.selective_dynamics,
@@ -365,6 +377,16 @@ class Factory:
             before = len(s)
             extra.append(_adsorb(s, item.guest))
             expected.update(x.specie.symbol for x in list(s)[before:])
+        if isinstance(spec.intent, IntentV2) and spec.intent.stack:
+            limits = spec.intent.stack.match
+            if limits.exact_atoms is not None and len(s) != limits.exact_atoms:
+                raise ValueError(
+                    f"Final structure has {len(s)} atoms, expected exactly {limits.exact_atoms} including adsorbates"
+                )
+            if len(s) > limits.max_atoms:
+                raise ValueError(
+                    f"Final structure has {len(s)} atoms, above max_atoms={limits.max_atoms} including adsorbates"
+                )
         slab = bool(
             spec.surface
             or spec.layers

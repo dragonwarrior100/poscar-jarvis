@@ -62,6 +62,8 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from pymatgen.core import Element, Lattice, Structure
 
+from app.geom.bonding import _COVALENT_RADII, CUTOFF_SCALE
+
 __all__ = [
     "AUTO_GAP_MAX_A",
     "AUTO_GAP_STEP_A",
@@ -215,6 +217,8 @@ def _auto_gap_value(
     inplane: np.ndarray,
     lower_id: Any,
     upper_id: Any,
+    *,
+    separate_sheets: bool = False,
 ) -> float:
     """Smallest 0.05 A plane-to-plane gap meeting the vdW criterion.
 
@@ -245,6 +249,16 @@ def _auto_gap_value(
         + np.array([_species_vdw(sp) for sp in up_sp])[None, :]
     ).ravel()
 
+    if separate_sheets:
+        # The vdW criterion alone can spuriously bond facing heavy atoms such
+        # as Bi, merging two requested layers during bond-graph validation.
+        # Use exactly the same radii and scale as the cutoff engine, with a
+        # small margin because the engine includes sites on the boundary.
+        lo_r = np.array([_COVALENT_RADII.get(sp.symbol, np.nan) for sp in lo_sp])
+        up_r = np.array([_COVALENT_RADII.get(sp.symbol, np.nan) for sp in up_sp])
+        cutoff = CUTOFF_SCALE * (lo_r[:, None] + up_r[None, :]).ravel()
+        thr = np.fmax(thr, cutoff + 0.01)
+
     # Per pair, the gap needed so that sqrt(dxy^2 + (dz0+gap)^2) >= thr.
     deficit = np.sqrt(np.maximum(thr * thr - dxy * dxy, 0.0)) - dz0
     need = max(float(np.max(deficit)), 0.0) if deficit.size else 0.0
@@ -271,13 +285,17 @@ def assemble_stack(
     order: Sequence[Any],
     interfaces: Sequence[Mapping[str, Any]] | None = None,
     vacuum_A: float = 20.0,
+    *,
+    layer_ids: frozenset[str] = frozenset(),
 ) -> Structure:
     """Assemble matched 2D components into one vertical stack.
 
     See the module docstring for the full contract.  Returns a new
     Structure (inputs untouched) whose in-plane lattice is the components'
     common one, c = stack thickness + vacuum_A along z, and whose sites
-    carry site_properties["component"].
+    carry site_properties["component"]. For two adjacent members of
+    layer_ids, automatic gaps also avoid inter-sheet cutoff bonds. An
+    omitted interface keeps 3.3 Å as a lower bound. Numeric gaps are exact.
     """
     if not isinstance(components, Mapping):
         raise ValueError("components must be a mapping of id -> Structure")
@@ -404,7 +422,9 @@ def assemble_stack(
         else:
             key = (ids[index - 1], cid)
             gap, shift = resolved[key]
-            if gap == "auto":
+            separate_sheets = all(cid in layer_ids for cid in key)
+            default_gap = separate_sheets and specs.get(key, {}).get("gap_A") is None
+            if gap == "auto" or default_gap:
                 assert lower_pack is not None  # index > 0 implies placed lower
                 gap = _auto_gap_value(
                     lower_pack,
@@ -412,7 +432,10 @@ def assemble_stack(
                     shift,
                     inplane,
                     *key,
+                    separate_sheets=separate_sheets,
                 )
+                if default_gap:
+                    gap = max(gap, DEFAULT_GAP_A)
             shift_cart = inplane.T @ np.asarray(shift, dtype=float)
             cart[:, :2] += shift_cart
             cart[:, 2] += (previous_top + gap) - float(np.min(cart[:, 2]))

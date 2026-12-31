@@ -171,6 +171,7 @@ def find_match(
     rigid: list[bool] | None = None,
     max_strain_pct: float = 5.0,
     max_atoms: int = 400,
+    exact_atoms: int | None = None,
     time_budget_s: float = 20.0,
 ) -> dict[str, Any]:
     ncomp = len(lattices)
@@ -226,6 +227,8 @@ def find_match(
     def evaluate() -> None:
         nonlocal best, best_key, best_any, best_any_key
         if timed_out["v"]:
+            return
+        if exact_atoms is not None and cur_atoms["v"] != exact_atoms:
             return
         if cur_atoms["v"] > max_atoms:
             return

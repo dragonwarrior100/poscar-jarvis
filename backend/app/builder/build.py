@@ -28,6 +28,7 @@ from app.builder.facts import (
 from app.builder.molecule_ops import _apply_box_molecule
 from app.builder.resolve import _layer_request, resolve_source
 from app.builder.slab_ops import _apply_slab
+from app.builder.terminations import cleavage_note, termination_request
 from app.intent import (
     BoxMoleculeOp,
     Intent,
@@ -144,6 +145,8 @@ def build(
     intent: Intent | IntentV2 | dict[str, Any],
     seed: int | None = None,
     progress: Callable[[str], None] | None = None,
+    *,
+    uploads: dict[int, Structure] | None = None,
 ) -> BuildOutput:
     """Build a structure from a validated intent.
 
@@ -192,7 +195,7 @@ def build(
     if isinstance(intent, IntentV2):
         from app.builder.interfaces import assemble
 
-        structure, notes, checks = assemble(intent, progress)
+        structure, notes, checks = assemble(intent, progress, uploads)
         return BuildOutput(
             structure=structure,
             seed=seed,
@@ -211,6 +214,8 @@ def build(
         progress("applying_operations")
     for op in intent.operations:
         structure = apply_operation(structure, op, rng)
+        if isinstance(op, SlabOp) and termination_request(op.termination_hint):
+            resolved.append(cleavage_note(structure))
 
     if intent.source.kind == "molecule":
         # The molecule arrives boxed with the default padding; the final box

@@ -29,7 +29,7 @@ export interface BuildResult {
 }
 
 interface MaterialSource {
-  kind: 'mp_id' | 'formula' | 'chemsys' | 'prototype' | 'molecule' | 'registry' | 'xyz';
+  kind: 'mp_id' | 'formula' | 'chemsys' | 'prototype' | 'molecule' | 'registry' | 'xyz' | 'upload';
   value: string;
   polymorph_hint?: string | null;
   spacegroup?: string | number | null;
@@ -87,7 +87,7 @@ export interface IntentV2 extends IntentFields {
       shift_frac: [number, number] | 'search';
       twist_deg: number;
     }>;
-    match: { max_strain_pct: number; max_atoms: number; strain_on: string[] };
+    match: { max_strain_pct: number; max_atoms: number; exact_atoms?: number | null; strain_on: string[] };
     vacuum_A: number;
   } | null;
   placements: Array<{

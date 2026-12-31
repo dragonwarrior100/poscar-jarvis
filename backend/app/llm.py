@@ -508,8 +508,9 @@ def interpret(text: str) -> Intent | IntentV2:
             result = (IntentV2 if v2 else Intent).model_validate(_extract_json(raw))
             if v2 and not result.clarifying_question and not interface_requests.complete_stack(result):
                 raise LLMError("Return a complete ordered stack or a clarifying question")
+            interface_requests.check_requested_geometry(text, result)
             return result
-        except (LLMError, ValidationError) as exc:
+        except (LLMError, ValueError) as exc:
             problems.append(str(exc))
             log.warning("interpret attempt %d failed validation: %s", attempt, exc)
             if attempt < _MAX_INTERPRET_ATTEMPTS:
@@ -654,8 +655,9 @@ def refine(text: str, previous_intent: Intent | IntentV2) -> tuple[Intent | Inte
             updated, changes = _parse_refine_output(raw, v2=v2)
             if v2 and not updated.clarifying_question and not interface_requests.complete_stack(updated):
                 raise LLMError("Return a complete ordered stack or a clarifying question")
+            interface_requests.check_requested_geometry(text, updated)
             return updated, changes
-        except (LLMError, ValidationError) as exc:
+        except (LLMError, ValueError) as exc:
             problems.append(str(exc))
             log.warning("refine attempt %d failed validation: %s", attempt, exc)
             if attempt < _MAX_INTERPRET_ATTEMPTS:

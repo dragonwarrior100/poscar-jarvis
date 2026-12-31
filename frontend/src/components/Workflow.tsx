@@ -609,12 +609,12 @@ export function WorkflowFailure({run, edit}: {run: Run; edit: () => void}) {
   );
 }
 
-const stackExample = 'Build a monolayer of WS2 on alpha-quartz SiO2 (001) with shared strain matching, max strain 3%, max 400 atoms, 20 Å vacuum';
+const stackExample = 'Build a 3x3x1 WS2 monolayer on O-terminated 2x2x2 alpha-quartz (001) with shared strain matching, max strain 3%, exactly 99 atoms, 3.3 Å gap, 20 Å vacuum';
 
 export function StackExample({fill}: {fill: (text: string) => void}) {
   return (
     <button type="button" className={action} title={stackExample} onClick={() => fill(stackExample)}>
-      WS2 on α-quartz (001) · shared strain
+      WS₂ on O-terminated quartz · 99 atoms
     </button>
   );
 }
@@ -633,9 +633,17 @@ export function WorkflowStart({w, fill}: {w: Workflow; fill: (text: string) => v
         </h2>
         <p className="text-sm leading-relaxed text-neutral-400">
           {w.inputs.length
-            ? 'Run as is to skip the planner, or describe how to transform the inputs. Each file becomes a separate case.'
+            ? 'Run each file as a case, or reference the files by number to build an interface. Give the Miller face for a bulk substrate.'
             : 'Speak or type a request below. Select any case to inspect its structure, then refine the whole batch in your next message.'}
         </p>
+        {w.inputs.length === 1 && <button type="button" className={action}
+          onClick={() => fill('WS2 on upload 1 (001) with shared strain matching')}>
+          WS₂ on file 1 (001)
+        </button>}
+        {w.inputs.length === 2 && <button type="button" className={action}
+          onClick={() => fill('upload 2 on upload 1 (001) with shared strain matching')}>
+          Sheet from file 2 on file 1 (001)
+        </button>}
         {!w.inputs.length && !w.useBase && <div className="flex flex-wrap gap-2">
           <button type="button" className={action}
             onClick={() => fill('Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.')}>

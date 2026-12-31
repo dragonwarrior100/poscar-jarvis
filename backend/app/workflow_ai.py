@@ -212,8 +212,13 @@ in the outer Plan.question.
 """
     + interface_requests.stack_instructions()
     + """
-For arbitrary supported
-slabs use an intent with ordered slab then supercell operations. Use surface for common ASE pure metal
+For arbitrary supported slabs use an intent with ordered slab then supercell operations.
+For a standalone slab set termination_hint on the slab op, e.g. "O", and symmetric=false
+unless symmetry is requested. Retain every explicit face and exact atom count.
+Use each uploaded parent in the initial plan. To stack uploaded POSCARs use
+series.intent.components with source kind "upload" and value "1" for the first file,
+"2" for the second, etc. Use slab with miller indices to cut a bulk file, layer
+to extract a sheet. For whole-file processing use the zero-based series.upload field. Use surface for common ASE pure metal
 slabs with exact [nx,ny,atomic layers], total vacuum and fixed bottom layers. Use layers for untwisted
 2D stacks, bottom first. Upload indices start at zero. Use series.operations for operations on the
 chosen source before mixing. Each series is a Cartesian product of compositions, replicas (independent
@@ -285,6 +290,25 @@ def _one_build(intent: Intent | IntentV2) -> Plan:
     return Plan(series=[Series(label=label[:120], intent=intent)])
 
 
+def _validate_uploads(plan: Plan, names: list[str], initial: bool) -> None:
+    """Whole-file series use zero-based indices. Prompt references count from 1."""
+    referenced = set()
+    for spec in plan.series:
+        if spec.upload is not None:
+            referenced.add(spec.upload)
+        if isinstance(spec.intent, IntentV2):
+            referenced.update(
+                int(component.source.value) - 1
+                for component in spec.intent.components
+                if component.source.kind == "upload"
+            )
+    available = set(range(len(names)))
+    if referenced - available:
+        raise ValueError("Unknown upload index. Number the attached files from 1.")
+    if initial and not plan.question and available - referenced:
+        raise ValueError("Include each uploaded input in the initial plan")
+
+
 def plan(
     text: str,
     base: Intent | IntentV2 | None,
@@ -297,10 +321,11 @@ def plan(
 ) -> Plan:
     if previous and previous.series and text.strip().lower() == "repeat plan":
         return previous
-    if not names and (
-        (not previous and not prior_text)
-        or (previous and len(previous.series) == 1 and previous.series[0].intent)
-    ):
+    if (
+        not previous
+        and not prior_text
+        and (not names or interface_requests.wants_stack(text))
+    ) or (previous and len(previous.series) == 1 and previous.series[0].intent):
         current = previous.series[0].intent if previous else base
         if current is not None and text.strip().lower() in {
             "use current",
@@ -312,7 +337,12 @@ def plan(
         local = interface_requests.local_intent(text, current)
         if local:
             if not previous:
-                return _one_build(local)
+                result = _one_build(local)
+                try:
+                    _validate_uploads(result, names, initial=True)
+                except ValueError as exc:
+                    return Plan(question=str(exc))
+                return result
             data = previous.model_dump()
             data["series"][0]["intent"] = local.model_dump()
             return Plan.model_validate(data)
@@ -320,7 +350,7 @@ def plan(
         names
         and not previous
         and (
-            mock
+            (mock and not interface_requests.wants_stack(text))
             or text.strip().lower()
             in {
                 "",
@@ -365,16 +395,25 @@ def plan(
                 RULES, payload, **({"abandoned": abandoned} if abandoned else {})
             )
             result = Plan.model_validate(parsed)
-            for spec in result.series:
-                if spec.upload is not None and spec.upload >= len(names):
-                    raise ValueError("Unknown upload index")
-            if (
-                names
-                and not previous
-                and not result.question
-                and {s.upload for s in result.series} != set(range(len(names)))
-            ):
-                raise ValueError("Include each uploaded input in the initial plan")
+            _validate_uploads(result, names, initial=not previous)
+            if result.series and interface_requests.requires_matched_stack(text):
+                stacks = [
+                    s.intent for s in result.series if isinstance(s.intent, IntentV2)
+                ]
+                if not stacks:
+                    raise ValueError(
+                        "Preserve the requested matched stack in one intent or clarify"
+                    )
+                for stack in stacks:
+                    interface_requests.check_requested_geometry(text, stack)
+            elif len(result.series) == 1:
+                spec = result.series[0]
+                if spec.intent:
+                    interface_requests.check_requested_geometry(text, spec.intent)
+                elif interface_requests.has_termination(text):
+                    raise ValueError(
+                        "Use an intent for a specific surface termination."
+                    )
             return result
         except (ValidationError, ValueError, llm.LLMError) as exc:
             if isinstance(exc, llm.LLMError) and not str(exc).startswith(

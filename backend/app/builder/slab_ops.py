@@ -15,6 +15,7 @@ from typing import Any
 from pymatgen.core import Structure
 from pymatgen.core.surface import SlabGenerator
 
+from app.builder.terminations import select_slab, termination_request
 from app.intent import SlabOp
 
 log = logging.getLogger(__name__)
@@ -46,10 +47,32 @@ def _apply_slab(structure: Structure, op: SlabOp) -> Structure:
     ``allow_smaller_than_ouc=True`` shrink the in-plane cell to the smallest
     repeat unit the orientation admits (the slab keeps its site count but a
     shorter, more orthogonal basis; the surface normal stays along c). The
-    first termination is used; an orientation with no terminations raises
-    ``ValueError``.
+    first termination is used for automatic cleavage. Explicit terminations
+    preserve the original surface basis and whole oriented repeats.
     """
     miller = tuple(int(i) for i in op.miller)
+    request = termination_request(op.termination_hint)
+    if request:
+        # LLL can interchange the surface axes. Preserve the chosen plane and
+        # center by geometric bounds so heavy atoms cannot wrap the opposite face.
+        generator = SlabGenerator(
+            structure.copy(),
+            miller,
+            min_slab_size=op.min_thickness_ang,
+            min_vacuum_size=op.vacuum_ang,
+            center_slab=False,
+            primitive=False,
+            lll_reduce=False,
+        )
+        slab = select_slab(generator, request, symmetric=op.symmetric)
+        z = slab.frac_coords[:, 2]
+        slab.translate_sites(
+            list(range(len(slab))),
+            [0, 0, (1 - z.min() - z.max()) / 2],
+            frac_coords=True,
+            to_unit_cell=False,
+        )
+        return slab
     generator_kwargs: dict[str, Any] = {
         "min_slab_size": op.min_thickness_ang,
         "min_vacuum_size": op.vacuum_ang,

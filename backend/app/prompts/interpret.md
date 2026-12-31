@@ -52,6 +52,7 @@ of operations. All numeric structure data comes from the builder.
 ## Operation rules (run in list order)
 
 - `supercell`: `scaling` = 3-vector `[a,b,c]` or 3x3 matrix. Range 1–50.
+- Use `termination_hint` on a slab for requested exposed planes, e.g. "O", "both:O", "bottom:Cl" or "SrO". Keep the user's species. Set symmetric to false unless specifically requested. Never substitute automatic cleavage for an explicit termination.
 - `slab`: `miller` = 3 integers. Defaults: `min_thickness_ang` 12, `vacuum_ang` 15,
   `symmetric` true. At most one per intent.
 - `substitute` / `vacancy` / `interstitial`: exactly one of `count` (int) or `fraction`
