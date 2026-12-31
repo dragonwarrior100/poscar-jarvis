@@ -94,7 +94,8 @@ def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Studio:
     monkeypatch.setenv("DEV_MOCK", "1")
     monkeypatch.setattr(gaudi, "service", lambda: "http://studio.test")
     monkeypatch.setattr(gaudi, "run", instance.run)
-    monkeypatch.setattr(gaudi, "_TARGET_CASES", 2)
+    # Under this byte target exactly two of our four-site FCC inputs fit.
+    monkeypatch.setattr(gaudi, "_TARGET_BYTES", 1_500)
     return instance
 
 
@@ -131,7 +132,7 @@ def _verify_export(state: dict, expected: set[str]) -> None:
 def test_single_submission_preserves_original_path(
     studio: _Studio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gaudi, "_TARGET_CASES", 20)
+    monkeypatch.setattr(gaudi, "_TARGET_BYTES", 20 * 1024**2)
     state = _start(mode="relax")
     assert state["status"] == "complete"
     assert len(studio.parts) == 1 and len(studio.parts[0]) == 8

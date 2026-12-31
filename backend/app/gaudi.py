@@ -20,13 +20,9 @@ from pymatgen.core import Structure
 from app.campaign_structures import checked, flags, parse_poscar
 
 MAX_ZIP = 64 * 1024**2
-# Studio's build_job counts *all* submitted files, including case.json.
-_MAX_INPUT_FILES = 6_000
 # Leave room for the original, final and selected POSCARs in a result.
-# Budget ~1 KiB per plan entry and ~2 KiB per results entry. Actual
-# download sizes depend on Studio and are still checked on receipt.
+# No file-count budget. Check the actual byte limits on upload and download.
 _TARGET_BYTES = 20 * 1024**2
-_TARGET_CASES = _MAX_INPUT_FILES // 2
 SELECTED = {"relaxed", "low energy", "diversity"}
 
 
@@ -63,9 +59,16 @@ class StudioHTTPError(httpx.HTTPStatusError):
         elif status == 404 or response.is_redirect:
             hint = "Check that the private service URL points to Gaudi Studio."
         elif phase == "upload" and status in (400, 413, 422):
-            hint = (
-                "Check Studio's 6,000-file and 64 MiB limits, model and cell settings."
-            )
+            hint = "Check Studio's 64 MiB upload limit, model and cell settings."
+            if status == 400:
+                # Older Studio versions used this error for large, valid file maps.
+                # Never retry the upload or echo the response body.
+                try:
+                    error = response.json()
+                except (ValueError, RecursionError):
+                    error = None
+                if error == {"error": "Select a folder containing POSCAR files."}:
+                    hint = "Check that Studio is running the updated Gaudi Studio YAML without the file-count limit."
         elif phase == "upload":
             hint = "Check Studio before resubmitting. JARVIS did not retry this upload."
         else:
@@ -147,13 +150,7 @@ def _encode(data: dict) -> bytes:
 
 def _payload(cases: Mapping[str, dict], options: dict) -> bytes:
     data = {k: options[k] for k in ("mode", "cell", "model", "batch", "fmax", "keep")}
-    files = files_for(cases, options["cell"])
-    if len(files) > _MAX_INPUT_FILES:
-        raise ValueError(
-            f"Studio upload has {len(files):,} files. Split it into batches of "
-            f"at most {_MAX_INPUT_FILES:,} files."
-        )
-    data.update(files=files, steps=1000, chips=1)
+    data.update(files=files_for(cases, options["cell"]), steps=1000, chips=1)
     return _encode(data)
 
 
@@ -183,17 +180,10 @@ def submissions(
     overhead = len(_payload({}, options)) - 1
     used = overhead
     chunks: list[list[str]] = []
-    used_files = 0
-    groups: dict[tuple[str, str], tuple[list[str], int, int]] = {}
+    groups: dict[tuple[str, str], tuple[list[str], int]] = {}
 
-    def append(ids: list[str], cost: int, count: int) -> None:
-        nonlocal used, used_files
-        if count > _MAX_INPUT_FILES:
-            raise ValueError(
-                f"One screening family and composition needs {count:,} files. "
-                f"Studio accepts at most {_MAX_INPUT_FILES:,} files per upload. "
-                "Use Pre-relax all or reduce that group's orderings."
-            )
+    def append(ids: list[str], cost: int) -> None:
+        nonlocal used
         if overhead + cost > MAX_ZIP:
             if screen:
                 raise ValueError(
@@ -201,18 +191,11 @@ def submissions(
                     "upload limit. Use Pre-relax all or reduce that group's orderings."
                 )
             raise ValueError("One input exceeds Studio's 64 MiB upload limit.")
-        if (
-            not chunks
-            or used + cost > target
-            or used_files + count > _MAX_INPUT_FILES
-            or len(chunks[-1]) + len(ids) > _TARGET_CASES
-        ):
+        if not chunks or used + cost > target:
             chunks.append([])
             used = overhead
-            used_files = 0
         chunks[-1].extend(ids)
         used += cost
-        used_files += count
 
     for cid, case in cases.items():
         if stop:
@@ -221,15 +204,15 @@ def submissions(
         cost = len(_encode(files)) - 1
         if screen:
             key = _screen_key(case)
-            ids, size, count = groups.get(key, ([], 0, 0))
+            ids, size = groups.get(key, ([], 0))
             ids.append(cid)
-            groups[key] = ids, size + cost, count + len(files)
+            groups[key] = ids, size + cost
         else:
-            append([cid], cost, len(files))
-    for ids, size, count in groups.values():
+            append([cid], cost)
+    for ids, size in groups.values():
         if stop:
             stop()
-        append(ids, size, count)
+        append(ids, size)
     # Preserve the exact file order of an unsplit request.
     return [list(cases)] if len(chunks) == 1 else chunks
 
@@ -399,7 +382,7 @@ def read_results(
         # logs and metadata for each input. Scale with our saved input
         # count, never with a count claimed by an untrusted archive.
         members = z.infolist()
-        if len(members) > max(6000, 64 + 8 * len(cases)):
+        if len(members) > 64 + 8 * len(cases):
             raise ValueError("Too many Studio ZIP entries for the submitted batch")
         names = {f.filename for f in members}
         if (
@@ -413,7 +396,9 @@ def read_results(
                 raise ValueError(f"Missing or oversized Studio file {path}")
             return z.read(path)
 
-        plan = json.loads(read("plan.json", 4_000_000))
+        # Keep compatibility with small archives. Allow more metadata for
+        # larger runs based on locally known inputs, inside the aggregate budget.
+        plan = json.loads(read("plan.json", max(4_000_000, 1024 * len(cases))))
         opts = plan["options"]
         mode = opts["mode"]
         if mode not in {"screen", "relax"} or opts["cell"] not in {"fixed", "bulk"}:
@@ -434,7 +419,7 @@ def read_results(
             if k in expected
         ):
             raise ValueError("Studio settings mismatch")
-        data = json.loads(read("results.json", 8_000_000))
+        data = json.loads(read("results.json", max(8_000_000, 2048 * len(cases))))
         rows = data["results"]
         if len(rows) != len(cases) or data["summary"]["inputs"] != len(cases):
             raise ValueError("ZIP must cover exactly the exported candidates")
