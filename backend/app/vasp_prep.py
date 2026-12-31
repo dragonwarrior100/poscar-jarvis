@@ -186,6 +186,35 @@ def _choose(
     )
 
 
+def grid_key(poscar: str) -> tuple[str, ...] | None:
+    """Identify equivalent VASP inputs among round-tripped, generated grids.
+
+    The recipe uses the cell, ordered species, counts and largest empty
+    gaps. Permuting the same set of sites among the same species groups
+    leaves these invariant. Keep the actual POSCAR and checks per case.
+    Restrict to the plain direct format produced by write_poscar.
+    """
+    lines = poscar.splitlines()
+    if len(lines) < 9 or lines[7] != "direct":
+        return None
+    symbols = lines[5].split()
+    counts = lines[6].split()
+    if len(symbols) != len(counts) or not all(n.isdecimal() for n in counts):
+        return None
+    sites = []
+    for symbol, count in zip(symbols, counts, strict=True):
+        for _ in range(int(count)):
+            if len(sites) + 8 >= len(lines):
+                return None
+            xyz, _, label = lines[8 + len(sites)].rpartition(" ")
+            if label != symbol or len(xyz.split()) != 3:
+                return None
+            sites.append(xyz)
+    if len(sites) != len(lines) - 8:
+        return None
+    return (*lines[1:8], *sorted(sites))
+
+
 def prepare(
     poscar: str,
     settings: dict[str, Any] | Settings,

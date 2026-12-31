@@ -51,12 +51,13 @@ import logging
 import warnings
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional, Sequence
 
 import numpy as np
-from pymatgen.core import Structure
-from pymatgen.analysis.local_env import CrystalNN
 from pymatgen.analysis.dimensionality import get_structure_components
+from pymatgen.analysis.local_env import CrystalNN
+from pymatgen.core import Structure
 
 try:  # optional at import time, mirroring app.validate (no import cycle)
     from pymatgen.core.molecule_structure_comparator import CovalentRadius
@@ -353,27 +354,53 @@ def _cutoff_components(structure: Structure) -> list[Component]:
     shortest independent in-plane translations.
     """
     n = structure.num_sites
-    uf = _TranslationUnionFind(n)
-    radii = [
-        _COVALENT_RADII.get(site.specie.symbol, None) for site in structure
-    ]
-    known = [r for r in radii if r is not None]
-    if n == 0 or not known:
-        return [
-            Component(0, (i,), None, "cutoff") for i in range(n)
-        ]
+    radii = np.array(
+        [_COVALENT_RADII.get(site.specie.symbol, np.nan) for site in structure]
+    )
+    if n == 0 or np.isnan(radii).all():
+        return [Component(0, (i,), None, "cutoff") for i in range(n)]
 
-    r_max = CUTOFF_SCALE * 2.0 * max(known)
-    for i, neighbors in enumerate(structure.get_all_neighbors(r_max)):
-        if radii[i] is None:
-            continue
-        for neighbor in neighbors:
-            j = int(neighbor.index)
-            if radii[j] is None:
-                continue
-            if neighbor.nn_distance <= CUTOFF_SCALE * (radii[i] + radii[j]):
-                translation = np.rint(np.asarray(neighbor.image)).astype(int)
-                uf.union(i, j, translation)
+    # Use the same neighbor list as get_all_neighbors, without constructing
+    # a Python PeriodicNeighbor for every candidate pair. Explicit sites
+    # preserve pymatgen's coincident-site exclusion. NaN never passes <=.
+    i, j, images, distances = structure.get_neighbor_list(
+        r=CUTOFF_SCALE * 2.0 * np.nanmax(radii), sites=structure.sites
+    )
+    bonded = distances <= CUTOFF_SCALE * (radii[i] + radii[j])
+    edges = np.column_stack((i[bonded], j[bonded], np.rint(images[bonded]))).astype(
+        np.int64
+    )
+    # Every arrangement gets its own element-specific bond test. On
+    # a fixed alloy lattice, longer bonds can change with each ordering.
+    # If the shortest-cutoff subset alone connects ALL sites in 3D, no
+    # additional edges can change its membership or increase its rank.
+    # Never infer a lower-dimensional component from this subset.
+    small = n <= 512 and len(edges) <= 4096
+    if small:
+        cell = np.asarray(structure.lattice.matrix, dtype=np.float64).tobytes()
+        core = distances[bonded] <= CUTOFF_SCALE * 2.0 * radii.min()
+        if not core.all() and core.sum() >= n + 2:
+            base = _small_components(n, cell, edges[core].tobytes())
+            if len(base) == 1 and base[0].dimensionality == 3:
+                return list(base)
+    if len(edges) > 1 and np.any(np.diff(edges[:, 0]) < 0):
+        edges = edges[np.argsort(edges[:, 0], kind="stable")]
+    if small:
+        return list(_small_components(n, cell, edges.tobytes()))
+    return _graph_components(n, structure.lattice.matrix, edges)
+
+
+@lru_cache(maxsize=16)
+def _small_components(n: int, cell: bytes, edges: bytes) -> tuple[Component, ...]:
+    matrix = np.frombuffer(cell, dtype=np.float64).reshape(3, 3)
+    graph = np.frombuffer(edges, dtype=np.int64).reshape(-1, 5)
+    return tuple(_graph_components(n, matrix, graph))
+
+
+def _graph_components(n: int, cart: np.ndarray, edges: np.ndarray) -> list[Component]:
+    uf = _TranslationUnionFind(n)
+    for edge in edges:
+        uf.union(int(edge[0]), int(edge[1]), edge[2:])
 
     members: dict[int, list[int]] = defaultdict(list)
     for i in range(n):
@@ -386,13 +413,8 @@ def _cutoff_components(structure: Structure) -> list[Component]:
         normal: Optional[tuple[float, float, float]] = None
         if dim == 2:
             t1, t2 = _two_independent_translations(cycles)
-            cart = structure.lattice.matrix
-            normal = _canonical_unit(
-                np.cross(t1 @ cart, t2 @ cart)
-            )
-        components.append(
-            Component(dim, tuple(sorted(site_ids)), normal, "cutoff")
-        )
+            normal = _canonical_unit(np.cross(t1 @ cart, t2 @ cart))
+        components.append(Component(dim, tuple(sorted(site_ids)), normal, "cutoff"))
     return components
 
 

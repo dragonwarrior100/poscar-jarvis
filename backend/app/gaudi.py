@@ -38,25 +38,69 @@ def files_for(cases: dict[str, dict], cell: str) -> dict[str, str]:
     return files
 
 
-def run(
-    cases: dict[str, dict],
-    options: dict,
-    notify: Callable[[str, str | None], None],
-    stop: Callable[[], None],
-) -> bytes:
-    """Submit at most once after acceptance. Never retry an ambiguous POST."""
+Notify = Callable[[str, str | None], None]
+Stop = Callable[[], None]
+
+
+def _client() -> httpx.Client:
     url = service()
     if not url:
         raise ValueError(
             "Gaudi is not configured. Export the studio directory and import its result ZIP."
         )
+    # Bound each network operation, never the lifetime of a Studio job.
+    return httpx.Client(base_url=url + "/", timeout=50, follow_redirects=False)
+
+
+def _wait(seconds: int, stop: Stop) -> None:
+    for _ in range(seconds):
+        stop()
+        time.sleep(1)
+
+
+def _retry_read[T](
+    read: Callable[[], T], job: str | None, notify: Notify, stop: Stop
+) -> T:
+    """Only GETs are replayable. Never retry a possibly accepted submission."""
+    delay = 3
+    while True:
+        stop()
+        try:
+            return read()
+        except httpx.HTTPStatusError as exc:
+            if not exc.response.is_server_error and exc.response.status_code not in (
+                408,
+                429,
+            ):
+                raise
+        except (httpx.UnsupportedProtocol, httpx.LocalProtocolError):
+            raise
+        except httpx.TransportError:
+            pass
+        notify(f"Gaudi · reconnecting to Studio in {delay}s", job)
+        _wait(delay, stop)
+        delay = min(delay * 2, 30)
+
+
+def _check_job(job: str) -> None:
+    if not isinstance(job, str) or not re.fullmatch("[a-f0-9]{16}", job):
+        raise ValueError("Unexpected Studio run ID")
+
+
+def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> bytes:
+    """Submit at most once after acceptance. Never retry an ambiguous POST."""
     data = {k: options[k] for k in ("mode", "cell", "model", "batch", "fmax", "keep")}
     data.update(files=files_for(cases, options["cell"]), steps=1000, chips=1)
-    if len(json.dumps(data).encode()) > MAX_ZIP:
-        raise ValueError("Batch exceeds Studio's upload limit, split the run.")
-    deadline = time.monotonic() + float(os.getenv("GAUDI_TIMEOUT_SECONDS", "21600"))
-    with httpx.Client(base_url=url + "/", timeout=50, follow_redirects=False) as client:
-        page = client.get("").raise_for_status().text
+    # Serialize once, even when Studio explicitly declines a busy HPU.
+    payload = json.dumps(
+        data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode()
+    if len(payload) > MAX_ZIP:
+        raise ValueError("Batch exceeds Studio's 64 MiB upload limit, split the run.")
+    with _client() as client:
+        page = _retry_read(
+            lambda: client.get("").raise_for_status().text, None, notify, stop
+        )
         match = re.search(
             r"""const\s+session\s*=\s*["']([a-zA-Z0-9_-]{16,100})["']""", page
         )
@@ -64,72 +108,104 @@ def run(
             raise ValueError(
                 "Studio session unavailable. Check the private service URL."
             )
+        delay = 4
         while True:
             stop()
             response = client.post(
-                "runs", headers={"X-Studio-Session": match[1]}, json=data
+                "runs",
+                headers={
+                    "X-Studio-Session": match[1],
+                    "Content-Type": "application/json",
+                },
+                content=payload,
             )
             if (
                 response.status_code != 409
                 or "already running" not in response.text.lower()
             ):
                 break
-            if time.monotonic() > deadline:
-                raise TimeoutError("Timed out waiting for the HPU")
             notify("Waiting for the current Studio batch", None)
-            time.sleep(4)
+            _wait(delay, stop)
+            delay = min(delay * 2, 30)
         job = response.raise_for_status().json()["id"]
-        if not isinstance(job, str) or not re.fullmatch("[a-f0-9]{16}", job):
-            raise ValueError("Unexpected Studio run ID")
+        del payload, data, response
+        _check_job(job)
         notify("Gaudi · starting", job)
-        failures = 0
-        while True:
-            stop()
-            if time.monotonic() > deadline:
-                raise TimeoutError(
-                    "Studio monitoring time limit reached. Check the Studio run ID."
-                )
-            try:
-                state = client.get(f"runs/{job}").raise_for_status().json()
-                failures = 0
-            except httpx.TransportError:
-                failures += 1
-                if failures >= 4:
-                    raise
-                time.sleep(3)
-                continue
-            if state.get("state") == "complete":
-                notify(f"Gaudi · {len(cases)}/{len(cases)} processed · downloading results", job)
-                break
-            if state.get("state") != "running":
-                raise ValueError(f"Studio run {job} failed. Inspect the Studio log.")
-            p = state.get("progress") or {}
-            completed = p.get("completed", p.get("done", 0))
-            if type(completed) is not int:
-                completed = 0
-            completed = min(len(cases), max(0, completed))
-            parts = [f"Gaudi · {completed}/{len(cases)} processed"]
-            phase = p.get("stage")
-            if phase in ("Preparing", "Loading model", "Checking forces against CPU", "Relaxing"):
-                parts.append(phase)
-            step = p.get("step")
-            if type(step) is int and 0 <= step <= 1000:
-                parts.append(f"FIRE {step}/1000")
-            force = p.get("max_force")
-            if type(force) in (int, float) and 0 <= force < math.inf:
-                parts.append(f"Batch max force {force:.4g} eV/Å")
-            parts.append(f"Target {options['fmax']:g} eV/Å")
-            notify(" · ".join(parts), job)
-            time.sleep(3)
-        stop()
+        return _monitor(client, job, notify, stop, len(cases), options["fmax"])
+
+
+def resume(
+    job: str,
+    notify: Notify,
+    stop: Stop,
+    *,
+    total: int | None = None,
+    target: float | None = None,
+) -> bytes:
+    """Reconnect to a saved Studio job using only status and download GETs."""
+    _check_job(job)
+    with _client() as client:
+        return _monitor(client, job, notify, stop, total, target)
+
+
+def _monitor(
+    client: httpx.Client,
+    job: str,
+    notify: Notify,
+    stop: Stop,
+    total: int | None = None,
+    target: float | None = None,
+) -> bytes:
+    path = f"runs/{job}"
+
+    def status() -> dict:
+        return client.get(path).raise_for_status().json()
+
+    def download() -> bytes:
+        # Start from byte zero on every attempt, discarding any interrupted stream.
         result = bytearray()
-        with client.stream("GET", f"runs/{job}/download") as response:
+        with client.stream("GET", f"{path}/download") as response:
             response.raise_for_status()
             for chunk in response.iter_bytes():
+                stop()
                 result.extend(chunk)
                 if len(result) > MAX_ZIP:
                     raise ValueError("Studio ZIP exceeds 64 MiB")
         return bytes(result)
+
+    while True:
+        state = _retry_read(status, job, notify, stop)
+        if state.get("state") == "complete":
+            count = f"{total}/{total} processed · " if total is not None else ""
+            notify(f"Gaudi · {count}downloading results", job)
+            return _retry_read(download, job, notify, stop)
+        if state.get("state") != "running":
+            raise ValueError(f"Studio run {job} failed. Inspect the Studio log.")
+        p = state.get("progress") or {}
+        completed = p.get("completed", p.get("done", 0))
+        completed = max(0, completed) if type(completed) is int else 0
+        if total is not None:
+            parts = [f"Gaudi · {min(total, completed)}/{total} processed"]
+        else:
+            parts = [f"Gaudi · {completed} processed"]
+        phase = p.get("stage")
+        if phase in (
+            "Preparing",
+            "Loading model",
+            "Checking forces against CPU",
+            "Relaxing",
+        ):
+            parts.append(phase)
+        step = p.get("step")
+        if type(step) is int and 0 <= step <= 1000:
+            parts.append(f"FIRE {step}/1000")
+        force = p.get("max_force")
+        if type(force) in (int, float) and 0 <= force < math.inf:
+            parts.append(f"Batch max force {force:.4g} eV/Å")
+        if target is not None:
+            parts.append(f"Target {target:g} eV/Å")
+        notify(" · ".join(parts), job)
+        _wait(3, stop)
 
 
 def _verify(original: str, final: str, cell: str, slab: bool = False) -> list[dict]:
@@ -162,11 +238,16 @@ def read_results(
         pending[case["sha"]].append(cid)
     resolved = {}
     with zipfile.ZipFile(io.BytesIO(blob)) as z:
-        names = z.namelist()
+        # A Studio result can include originals, finals, VASP copies,
+        # logs and metadata for each input. Scale with our saved input
+        # count, never with a count claimed by an untrusted archive.
+        members = z.infolist()
+        if len(members) > max(6000, 64 + 8 * len(cases)):
+            raise ValueError("Too many Studio ZIP entries for the submitted batch")
+        names = {f.filename for f in members}
         if (
-            len(names) > 6000
-            or len(set(names)) != len(names)
-            or sum(f.file_size for f in z.infolist()) > 256 * 1024**2
+            len(names) != len(members)
+            or sum(f.file_size for f in members) > 256 * 1024**2
         ):
             raise ValueError("Ambiguous or oversized Studio ZIP")
 

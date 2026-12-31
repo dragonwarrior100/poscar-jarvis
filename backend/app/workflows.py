@@ -8,12 +8,13 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
 import uuid
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -252,9 +253,16 @@ def _interrupt_activity(state: dict, detail: str) -> None:
 
 
 class Campaign:
-    def __init__(self, folder: Path, request: Request, state: dict):
+    def __init__(
+        self,
+        folder: Path,
+        request: Request,
+        state: dict,
+        *,
+        lock: FileLock | None = None,
+    ):
         self.folder = folder
-        self.lock = FileLock(folder / "worker.lock", thread_local=False)
+        self.lock = lock or FileLock(folder / "worker.lock", thread_local=False)
         self.req = request
         self.state = state
         self.details: dict[str, dict] = {}
@@ -262,6 +270,7 @@ class Campaign:
         self.partial = False
         self.source_cache: dict = {}
         self.next_progress = 0.0
+        self.grid_decks: dict[tuple[str, ...], dict] | None = None
 
     def activity(self, tool: str, detail: str, status: str = "ok") -> None:
         """Only the campaign worker mutates the public log, never a late model reply."""
@@ -334,9 +343,23 @@ class Campaign:
             row.update(status="ready", selection="original")
         if row["status"] == "ready":
             try:
-                deck = vasp_prep.prepare(
-                    detail["poscar"], self.req.settings, self.req.profiles
+                # Only generated grids share decks, within a campaign with
+                # fixed settings and profiles. Never reuse for Studio output.
+                cache = self.grid_decks
+                key = (
+                    vasp_prep.grid_key(detail["poscar"])
+                    if cache is not None and result is None
+                    else None
                 )
+                if cache is not None and key is not None and key in cache:
+                    deck = cache[key]
+                else:
+                    deck = vasp_prep.prepare(
+                        detail["poscar"], self.req.settings, self.req.profiles
+                    )
+                    if cache is not None and key is not None:
+                        cache.clear()  # replicas are consecutive
+                        cache[key] = deck
                 row.update(profile=deck["profile"])
                 detail.update(vasp=deck, stage=True)
             except Exception as exc:  # noqa: BLE001 - one failed deck must not discard the batch
@@ -414,6 +437,8 @@ class Campaign:
         req = self.req
         total = sum(spec.count() for spec in plan.series)
         candidates = structures.expand(plan, self.state["seed"])
+        if req.mode == "off" and all(s.grid and s.upload is None for s in plan.series):
+            self.grid_decks = {}
         factory = structures.Factory(plan, [u.poscar for u in req.inputs])
         factory.cache.update(self.source_cache)
         rows: list[dict] = []
@@ -483,12 +508,17 @@ class Campaign:
                 "No structures passed validation. Inspect each case and revise the request."
             )
 
-    def collect(self) -> dict:
+    def collect(self, resume_job: str | None = None) -> dict:
         req = self.req
 
         def notify(stage: str, job: str | None) -> None:
+            # Persist acceptance immediately. A repeated poll need not rewrite the
+            # entire case list, and a transient wait must never clear an accepted ID.
+            accepted = self.state.get("gaudi_id") or job
+            if self.state["stage"] == stage and self.state.get("gaudi_id") == accepted:
+                return
             self.activity("Gaudi Studio", stage, "running")
-            self.checkpoint(stage=stage, gaudi_id=job)
+            self.checkpoint(stage=stage, gaudi_id=accepted)
 
         if req.cell == "bulk":
             for c in self.cases.values():
@@ -506,7 +536,7 @@ class Campaign:
                     raise ValueError(
                         "Cell relaxation requires unconstrained bulk structures"
                     )
-        if (self.folder / "import.zip").is_file():
+        if resume_job is None and (self.folder / "import.zip").is_file():
             self.checkpoint(stage="Checking Studio results")
             results, meta = gaudi.read_results(
                 (self.folder / "import.zip").read_bytes(),
@@ -524,7 +554,16 @@ class Campaign:
                 "Studio ZIP imported. Mode, model and force threshold reflect the archived run."
             )
         else:
-            blob = gaudi.run(self.cases, self.state, notify, self.stop)
+            if resume_job is None:
+                blob = gaudi.run(self.cases, self.state, notify, self.stop)
+            else:
+                blob = gaudi.resume(
+                    resume_job,
+                    notify,
+                    self.stop,
+                    total=len(self.cases),
+                    target=req.fmax,
+                )
             self.stop()
             self.checkpoint(stage="Checking Studio results")
             results, meta = gaudi.read_results(blob, self.cases, self.state)
@@ -632,7 +671,6 @@ class Campaign:
                 req.text,
                 mock=self.state["mock"],
             )
-        files = gaudi.files_for(self.cases, req.cell)
         results = {}
         advanced = req.mode != "off" or imported
         if req.restage:
@@ -643,6 +681,46 @@ class Campaign:
                 "Reused validated Studio geometries and selection. No new HPU job was launched."
             )
         elif advanced:
+            results = self.studio(imported=imported)
+        else:
+            self.note("Prepared original geometries without MLIP relaxation.")
+        self.stage(results, advanced=advanced, study=study)
+
+    def resume(self, job: str) -> None:
+        """Recover only a known submission. Never invoke planners or dispatch again."""
+        self.stop()
+        self.activity("Gaudi Studio", "Reconnecting to Studio", "running")
+        self.checkpoint(stage="Gaudi · reconnecting")
+        for row in self.state["cases"]:
+            self.stop()
+            if row["status"] == "error":
+                self.partial = True
+                continue
+            if row["status"] == "duplicate":
+                continue
+            cid = row["id"]
+            if row["status"] != "built" or not re.fullmatch(r"c[0-9]{4,}", cid):
+                raise ValueError("Incomplete Studio input records")
+            case = _load(self.folder / (cid + ".json"))
+            if (
+                case["original"] != case["poscar"]
+                or hashlib.sha256(case["original"].encode()).hexdigest() != case["sha"]
+            ):
+                raise ValueError("Saved Studio input changed. Check the Studio run ID.")
+            self.cases[cid] = self.details[cid] = case
+        if not self.cases:
+            raise ValueError("Missing saved Studio inputs")
+        if self.req.research and not self.state.get("papers"):
+            self.partial = True
+            message = (
+                "Literature review interrupted by restart. Settings are provisional."
+            )
+            self.activity("Literature review", message, "error")
+            self.note(message)
+        self.stage(self.studio(resume_job=job), advanced=True)
+
+    def studio(self, *, imported: bool = False, resume_job: str | None = None) -> dict:
+        if resume_job is None:
             action = (
                 "Checking imported results"
                 if imported
@@ -650,24 +728,29 @@ class Campaign:
             )
             self.activity("Gaudi Studio", action, "running")
             self.checkpoint(stage=action)
-            try:
-                results = self.collect()
-                self.activity("Gaudi Studio", f"Read {len(results):,} results")
-            except Cancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001 - preserve validated originals on a Studio failure
-                self.partial = True
-                self.activity(
-                    "Gaudi Studio",
-                    "Could not validate Studio results. Check run notes.",
-                    "error",
-                )
-                self.note(_message(exc))
-                self.note(
-                    "No VASP starts staged. The original Studio inputs are available in the ZIP."
-                )
-        else:
-            self.note("Prepared original geometries without MLIP relaxation.")
+        try:
+            results = self.collect(resume_job)
+            self.activity("Gaudi Studio", f"Read {len(results):,} results")
+            return results
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - preserve originals on a Studio failure
+            self.partial = True
+            self.activity(
+                "Gaudi Studio",
+                "Could not validate Studio results. Check run notes.",
+                "error",
+            )
+            self.note(_message(exc))
+            self.note(
+                "No VASP starts staged. The original Studio inputs are available in the ZIP."
+            )
+            return {}
+
+    def stage(
+        self, results: dict, *, advanced: bool, study: Future | None = None
+    ) -> None:
+        files = gaudi.files_for(self.cases, self.req.cell)
         self.activity(
             "Prepare VASP", "Checking inputs and matching Slurm profiles", "running"
         )
@@ -745,9 +828,12 @@ class Campaign:
         self.stop()
         self.checkpoint(**terminal)
 
-    def execute(self) -> None:
+    def execute(self, resume_job: str | None = None) -> None:
         try:
-            self.process()
+            if resume_job is None:
+                self.process()
+            else:
+                self.resume(resume_job)
         except Cancelled:
             _interrupt_activity(self.state, "Local processing cancelled")
             self.note(
@@ -859,34 +945,72 @@ def start(req: Request) -> dict:
     return _start(req)
 
 
+def _can_resume(folder: Path, state: dict) -> bool:
+    job = state.get("gaudi_id")
+    return (
+        state["status"] == "running"
+        and isinstance(job, str)
+        and bool(re.fullmatch("[a-f0-9]{16}", job))
+        and state.get("mode") in {"relax", "screen"}
+        and not state.get("studio")
+        and not state.get("restage")
+        and not (folder / "import.zip").exists()
+        and not (folder / "cancel").exists()
+        and bool(state.get("cases"))
+        and state.get("total") == len(state["cases"]) == state.get("done")
+        and (
+            state.get("stage", "").startswith("Gaudi · ")
+            or state.get("stage") == "Checking Studio results"
+        )
+    )
+
+
 @router.get("/{uid}")
 @router.get("/status")
 def status(uid: ID) -> dict:
-    path = ROOT / uid / "status.json"
+    folder = ROOT / uid
+    path = folder / "status.json"
     state = _load(path)
-    if state["status"] in ACTIVE:
-        # Across both uvicorn workers, a lost lock means the original worker died.
-        # Never resubmit automatically when a remote launch may have succeeded.
-        try:
-            with FileLock(path.with_name("worker.lock"), timeout=0):
-                state = _load(path)
-                if state["status"] in ACTIVE:
-                    _interrupt_activity(state, "Worker interrupted")
-                    state.update(
-                        status="failed", stage="Worker interrupted", updated=time.time()
-                    )
-                    state["notes"].append(
-                        "Check Studio for an existing job before rerunning."
-                    )
-                    _save(path, state)
-        except Timeout:
-            pass
-    return state
+    if state["status"] not in ACTIVE:
+        return state
+    # One poll takes ownership across uvicorn workers. Hand this exact lock to
+    # the worker without a gap, even while it waits in the executor queue.
+    lock = FileLock(folder / "worker.lock", thread_local=False)
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        return state
+    submitted = False
+    try:
+        state = _load(path)
+        if state["status"] not in ACTIVE:
+            return state
+        if _can_resume(folder, state):
+            if not SLOTS.acquire(blocking=False):
+                return state  # A later poll can try again after a slot frees up.
+            try:
+                req = Request.model_validate(_load(folder / "request.json"))
+                worker = Campaign(folder, req, state, lock=lock)
+                RUNS.submit(worker.execute, state["gaudi_id"])
+                submitted = True
+            except Exception:  # noqa: BLE001 - handle a lost request like any interruption
+                SLOTS.release()
+            else:
+                return _load(path)  # Don't serialize the worker's mutable dictionary.
+        _interrupt_activity(state, "Worker interrupted")
+        state.update(status="failed", stage="Worker interrupted", updated=time.time())
+        state["notes"].append("Check Studio for an existing job before rerunning.")
+        _save(path, state)
+        return state
+    finally:
+        if not submitted:
+            lock.release()
 
 
 @router.post("/{uid}/cancel")
 def cancel(uid: ID) -> dict:
-    if status(uid)["status"] in ACTIVE:
+    # A cancellation request must never start a recovery.
+    if _load(ROOT / uid / "status.json")["status"] in ACTIVE:
         (ROOT / uid / "cancel").touch()
     return {"id": uid}
 

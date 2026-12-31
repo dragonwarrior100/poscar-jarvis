@@ -396,23 +396,9 @@ def _oxi_state_guess_info(structure: Structure) -> str:
     assignment) or an internal pymatgen error both produce an explicit
     "no guess" note.
     """
-    # Plain element amounts so an oxidized input structure (Na+/Cl-) does not
-    # confuse the guesser.
-    comp = Composition(dict(structure.composition.get_el_amt_dict())).reduced_composition
-    # Oxidation-state guessing is combinatorial in the reduced coefficients:
-    # large coprime supercells (e.g. a 309-atom heterostructure) can take
-    # tens of seconds. It is info-only, so skip it for compositions whose
-    # reduced atom count exceeds the cap and report "no guess" instead.
-    if comp.num_atoms > _OXI_GUESS_MAX_REDUCED_ATOMS:
+    guess = _oxi_state_charges(structure)
+    if not guess:
         return "oxidation states: no charge-neutral guess found (info only)"
-    try:
-        guesses = comp.oxi_state_guesses()
-    except Exception as exc:  # noqa: BLE001 - info only, never fatal
-        log.debug("oxi_state_guesses failed for %s: %s", comp, exc)
-        guesses = []
-    if not guesses:
-        return "oxidation states: no charge-neutral guess found (info only)"
-    guess = guesses[0]
     pretty = " ".join(f"{el}({val:+g})" for el, val in sorted(guess.items()))
     return f"oxidation-state guess (info only): {pretty}"
 
@@ -457,10 +443,31 @@ def _oxi_state_charges(structure: Structure) -> Optional[dict[str, float]]:
     internally) — callers must then fall back to geometry only, never
     fake charges.
     """
-    comp = Composition(dict(structure.composition.get_el_amt_dict())).reduced_composition
+    # Plain element amounts so an oxidized input structure (Na+/Cl-) does not
+    # confuse the guesser.
+    comp = Composition(
+        dict(structure.composition.get_el_amt_dict())
+    ).reduced_composition
+    # Oxidation-state guessing is combinatorial in the reduced coefficients:
+    # large coprime supercells (e.g. a 309-atom heterostructure) can take
+    # tens of seconds. It is info-only, so skip it for compositions whose
+    # reduced atom count exceeds the cap and report "no guess" instead.
     if comp.num_atoms > _OXI_GUESS_MAX_REDUCED_ATOMS:
         return None
     try:
+        # pymatgen treats a single element as neutral. For a mixture its
+        # default candidates are ICSD states, falling back to common ones.
+        # If every possible site charge has the same strict sign, no sum
+        # can be zero. This avoids enumerating e.g. all valences of every
+        # site in a metal alloy. Leave mixed signs and zeros to pymatgen.
+        if len(comp) > 1:
+            states = [
+                el.icsd_oxidation_states or el.common_oxidation_states for el in comp
+            ]
+            if all(states) and (
+                all(min(v) > 0 for v in states) or all(max(v) < 0 for v in states)
+            ):
+                return None
         guesses = comp.oxi_state_guesses()
     except Exception as exc:  # noqa: BLE001 - info only, never fatal
         log.debug("oxi_state_guesses failed for %s: %s", comp, exc)
@@ -1806,8 +1813,11 @@ def _grouped_for_poscar(
     Oxidation states are stripped from the copy: pymatgen happily writes
     ``Na+`` on the species line, which VASP cannot parse.
     """
-    work = structure.copy()
+    # Poscar already copies sites on construction. Only make a working
+    # copy here if we need to mutate it before the stable grouping.
+    work = structure
     if any(getattr(sp, "oxi_state", 0) for sp in work.species):
+        work = structure.copy()
         work.remove_oxidation_states()
 
     symbols = [site.specie.symbol for site in work]
