@@ -340,13 +340,17 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
 
 const pageSize = 50;
 
+function selectionLabel(c: Run['cases'][number]) {
+  return c.status === 'review' && c.selection === 'awaiting Studio' ? 'No Studio result' : c.selection;
+}
+
 function Cases({w, run}: {w: Workflow; run: Run}) {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
   const q = query.trim().toLowerCase();
   // Filter the full sweep but only mount one page of cards in the DOM.
   const cases = useMemo(() => !q ? run.cases : run.cases.filter(c =>
-    [c.id, c.label, c.formula, c.selection, c.status, c.profile, c.group]
+    [c.id, c.label, c.formula, selectionLabel(c), c.status, c.profile, c.group]
       .some(x => x?.toLowerCase().includes(q))), [run.cases, q]);
   const pages = Math.max(1, Math.ceil(cases.length / pageSize));
   const currentPage = Math.min(page, pages);
@@ -388,7 +392,7 @@ function Cases({w, run}: {w: Workflow; run: Run}) {
             </span>
             <span className="block truncate text-neutral-300">{c.label}</span>
             {(c.selection || c.formula) && <span className="block break-words text-[11px] text-neutral-400">
-              {c.status}{c.selection && c.selection !== c.status && ' · ' + c.selection}{c.profile && ' · ' + c.profile}
+              {c.status}{c.selection && c.selection !== c.status && ' · ' + selectionLabel(c)}{c.profile && ' · ' + c.profile}
             </span>}
             {c.delta_eV != null && <span className="block text-[11px] text-cyan-300">
               ΔE {c.delta_eV.toFixed(4)} eV · {c.group?.slice(0, 7)}
@@ -425,8 +429,9 @@ export function WorkflowSidebar({w, baseFormula, open}: {
           {!w.id && <button type="button" onClick={w.clearRecent} title="Forget local history" className={link}>Clear</button>}
         </div>}
         {w.archived && run && <div className="space-y-1 rounded border border-amber-400/30 bg-amber-400/5 p-2 leading-relaxed text-amber-100">
-          <div className={small}>Saved copy · read-only</div>
-          <p>{run.updated ? new Date(run.updated * 1000).toLocaleString() : 'Last known state'} · Server unavailable</p>
+          <div className={small}>{w.reconnecting ? 'Reconnecting' : 'Saved copy'} · read-only</div>
+          {!!run.updated && <p>Last update · {new Date(run.updated * 1000).toLocaleString()}</p>}
+          <p>{w.reconnecting ? 'Checking the same run automatically.' : 'This server can’t find the run. Temporary storage may have been cleared.'}</p>
           {(run.status === 'queued' || run.status === 'running') && <p>Progress may have changed. Check Studio before starting again.</p>}
           <button type="button" className={link} onClick={w.retry}>Check server</button>
         </div>}
@@ -547,7 +552,7 @@ function Report({w, run}: {w: Workflow; run: Run}) {
       {c && <div className="space-y-1">
         <h3 className={small}>{c.id} · {c.status}</h3>
         <p className="text-sm font-semibold text-cyan-200">{c.label}</p>
-        {c.selection && <p>{c.selection}</p>}
+        {c.selection && <p>{selectionLabel(c)}</p>}
         {c.energy_eV != null && <p>MLIP energy · {c.energy_eV.toFixed(5)} eV</p>}
         {detail?.mlip?.force != null && <p>Final force · {detail.mlip.force.toPrecision(4)} eV/Å after {detail.mlip.steps} steps</p>}
         {detail?.mlip?.note && <p>{detail.mlip.note}</p>}

@@ -221,6 +221,7 @@ If validation_error is present, retry the failed turn from the last valid draft.
 required call, use allowed_fields when given, and preserve every scientific constraint.
 Ask a question if the request cannot be represented without dropping a constraint.
 Use up to 20 brief assumption strings. Keep labels and family names within 120 characters.
+Leave site, atom and grid counts out of assumptions. Python reports them from measured structures.
 New sources append series. Edits use the latest series or specify target (1-based).
 Set finish=false to measure a draft and see results before editing it. Continue by returning
 only NEW calls. Finish with empty calls to accept a measured draft. reset=true discards
@@ -505,6 +506,63 @@ class Session:
         return measurements, factory.cache
 
 
+_COUNT_CLAIM = re.compile(
+    r"\b(?:\d[\d,]*|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million)"
+    r"\b(?:[\s-]+[a-z]+){0,3}[\s-]+"
+    r"(?:sites?|atoms?|compositions|arrangements|orderings|replicas|cases)\b"
+    r"|\b(?:sites?|atoms?|compositions?|cases?)\s*(?:[=:]|is|are)\s*\d",
+    re.IGNORECASE,
+)
+
+
+def record_grid_notes(plan: ai.Plan, measurements: list[dict] | None = None) -> None:
+    """Replace planner estimates with facts after preview or from a saved grid."""
+    facts = []
+    for index, spec in enumerate(plan.series):
+        grid = spec.grid
+        if not grid or grid.sites is None:
+            continue
+        parent = (
+            f"{measurements[index]['parent_atoms']:,} parent atoms · "
+            if measurements
+            else ""
+        )
+        orderings = "arrangement" if spec.replicas == 1 else "arrangements"
+        facts.append(
+            f"Measured series {index + 1} · {parent}{grid.sites:,} eligible {spec.host} "
+            f"{'site' if grid.sites == 1 else 'sites'}. "
+            f"{'/'.join(grid.elements)} · {grid.count():,} compositions · "
+            f"{spec.replicas:,} {orderings} requested per composition · "
+            f"{spec.count():,} cases before duplicate checks."
+        )
+    if not facts:
+        return
+
+    # Don't edit numbers in prose. A site count can refer to the entire
+    # supercell, the selected sublattice or just one layer. Keep other notes.
+    notes = []
+    for note in plan.assumptions:
+        if _COUNT_CLAIM.search(note):
+            note = re.sub(
+                r"\s*\([^()]*\)",
+                lambda m: "" if _COUNT_CLAIM.search(m[0]) else m[0],
+                note,
+            ).strip()
+            if not note or _COUNT_CLAIM.search(note):
+                continue
+        notes.append(note)
+    if measurements is None and notes == plan.assumptions:
+        return
+    # Preserve the 20-entry Plan contract even for very large multi-series runs.
+    if len(notes) == 20:
+        notes[18:] = [" ".join(notes[18:])]
+    if len(notes) + len(facts) > 20:
+        facts = [" ".join(facts)]
+    plan.assumptions = notes + facts
+
+
 def _validate(text: str, plan: ai.Plan, names: list[str], initial: bool) -> None:
     ai._validate_uploads(plan, names, initial=initial)
     if plan.question:
@@ -720,6 +778,7 @@ def plan(
                     "ok",
                 )
                 if finish:
+                    record_grid_notes(result, measurements if attached else None)
                     session.cache = cache
                 else:
                     session.draft = result.series

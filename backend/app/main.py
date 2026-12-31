@@ -24,6 +24,7 @@ from typing import Annotated, Any
 from fastapi import FastAPI, HTTPException
 from fastapi import Path as PathParam
 from fastapi import Query as QueryParam
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -49,12 +50,29 @@ API_VERSION = "1"
 log = logging.getLogger("poscar-jarvis")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "info").upper())
 
+
+class WorkflowCompression(GZipMiddleware):
+    """Compress large workflow reads without touching ZIP downloads or Builder events."""
+
+    async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
+        path = scope.get("path", "")
+        if (
+            scope.get("method") == "GET"
+            and path.startswith("/api/workflows/")
+            and not path.endswith("/bundle")
+        ):
+            await super().__call__(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
 app = FastAPI(
     title="POSCAR-JARVIS",
     version="0.1.0",
     description=f"Natural language to validated VASP POSCAR. Wire contract v{API_VERSION}.",
 )
 
+app.add_middleware(WorkflowCompression, minimum_size=32_768, compresslevel=1)
 app.include_router(workflow_checks.router)
 app.include_router(workflows.router)
 _DOWNLOAD_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="download")

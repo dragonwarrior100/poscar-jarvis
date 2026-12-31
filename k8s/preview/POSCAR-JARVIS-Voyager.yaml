@@ -78,13 +78,16 @@ spec:
                 secretKeyRef: {name: s3-workspace, key: S3_PREFIX, optional: true}
           startupProbe:
             httpGet: {path: /healthz, port: http}
+            timeoutSeconds: 5
             periodSeconds: 5
             failureThreshold: 36
           readinessProbe:
             httpGet: {path: /healthz, port: http}
+            timeoutSeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet: {path: /healthz, port: http}
+            timeoutSeconds: 5
             periodSeconds: 20
 ---
 apiVersion: v1

@@ -825,7 +825,7 @@ function App() {
   const failure = workflowMode && wf.run?.status === 'failed'
     ? <WorkflowFailure run={wf.run} edit={restoreSavedRequest} /> : null;
   const status = workflowMode
-    ? wf.missing ? 'Unavailable' : wf.archived ? 'Saved' : wf.sendingLabel || wf.run?.status || 'Idle'
+    ? wf.reconnecting ? 'Reconnecting' : wf.missing ? 'Unavailable' : wf.archived ? 'Saved' : wf.sendingLabel || wf.run?.status || 'Idle'
     : loading
     ? buildStage
       ? `BUILDING · ${stageLabel(buildStage).toUpperCase()}`
@@ -1256,7 +1256,7 @@ function App() {
             <p className="mt-2 px-1 font-mono text-[11px] leading-relaxed text-neutral-600">
               {readOnly ? (
                 wf.missing ? 'Choose another run or start a new one.' :
-                  'Saved copy · Use request opens a new draft with the prompt and seed. Reattach any input files.'
+                  'Use request opens a draft with the same prompt and seed. Gaudi stays off. Reattach any input files.'
               ) : supported ? (
                 <>
                   hold <span className="text-neutral-400">SPACE</span> or click the mic — it

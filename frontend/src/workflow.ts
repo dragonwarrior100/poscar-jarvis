@@ -139,22 +139,30 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res.status === 204 ? undefined as T : res.json();
 }
 
+function missingRun(err: unknown) {
+  // Only the backend's status response can establish that a run is absent.
+  return err instanceof WorkflowHttpError && err.status === 404 && err.message === 'Run or candidate not found';
+}
+
 async function readRun(id: string, signal: AbortSignal, rows: Row[]): Promise<Run> {
-  try {
-    const suffix = rows.length >= 1000 ? '&append_after=' + rows.length : '';
-    const {case_offset, ...data} = await request<Run & {case_offset?: number}>(
-      API + '/status?uid=' + encodeURIComponent(id) + suffix, {signal});
-    if (case_offset !== undefined) {
-      if (case_offset !== rows.length || data.id !== id || !Array.isArray(data.cases))
-        return request<Run>(path(id), {signal});
-      data.cases = data.cases.length ? rows.concat(data.cases) : rows;
+  const status = API + '/status?uid=' + encodeURIComponent(id);
+  const delta = status + '&append_after=' + rows.length;
+  // Retry an unsupported delta with the full query before the legacy path.
+  // A proxy may accept the query route and reject the path (or vice versa).
+  for (const url of rows.length >= 1000 ? [delta, status] : [status]) {
+    try {
+      const {case_offset, ...data} = await request<Run & {case_offset?: number}>(url, {signal});
+      if (case_offset !== undefined) {
+        if (url !== delta || case_offset !== rows.length || data.id !== id ||
+            data.status !== 'running' || !Array.isArray(data.cases)) continue;
+        data.cases = data.cases.length ? rows.concat(data.cases) : rows;
+      }
+      return data;
+    } catch (err) {
+      if (!(err instanceof WorkflowHttpError) || ![404, 422].includes(err.status) || missingRun(err)) throw err;
     }
-    return data;
-  } catch (err) {
-    // Older servers only expose the path route. A proxy 404 is not proof of a lost run.
-    if (!(err instanceof WorkflowHttpError) || ![404, 422].includes(err.status) || err.message === 'Run or candidate not found') throw err;
-    return request<Run>(path(id), {signal});
   }
+  return request<Run>(path(id), {signal});
 }
 
 const PAGE_SIZE = 8;
@@ -284,6 +292,9 @@ export function useWorkflow(
   const [configError, setConfigError] = useState('');
   const [connection, setConnection] = useState('');
   const [attempt, retry] = useState(0);
+  const [statusCheck, checkStatus] = useState(0);
+  const latest = useRef(run);
+  latest.current = run;
   const sending = useRef(false);
   const [sendingLabel, setSendingLabel] = useState('');
   const notify = useRef('');
@@ -356,8 +367,10 @@ export function useWorkflow(
         }
       } catch (err) {
         if (ac.signal.aborted) return;
-        const lost = err instanceof WorkflowHttpError && err.status === 404 && err.message === 'Run or candidate not found';
-        const copy = await readHistory<Run>(id, 'run').catch(() => undefined);
+        const lost = missingRun(err);
+        // A browser backup can lag the open tab or fail when storage is full.
+        const copy = latest.current?.id === id ? latest.current :
+          await readHistory<Run>(id, 'run').catch(() => undefined);
         if (ac.signal.aborted) return;
         if (copy?.id === id) {
           setRun(copy);
@@ -374,13 +387,15 @@ export function useWorkflow(
           setConnection('');
           return;
         }
-        setConnection(message(err) + ' · retrying the server');
+        const reason = err instanceof WorkflowHttpError && err.status === 404
+          ? 'Workflow status unavailable (HTTP 404)' : message(err);
+        setConnection(reason + ' · retrying this run in 6 seconds');
         timer = window.setTimeout(poll, 6000);
       }
     }
     void poll();
     return () => { ac.abort(); window.clearTimeout(timer); };
-  }, [active, attempt, config, id]);
+  }, [active, attempt, config, id, statusCheck]);
 
   useEffect(() => {
     if (!archived || !id) return;
@@ -411,15 +426,16 @@ export function useWorkflow(
       .catch(err => {
         if (ac.signal.aborted) return;
         if (!archived && err instanceof WorkflowHttpError && err.status === 404 && run) {
-          // If the pod changed between two case clicks, recover immediately.
+          // A missing preview is not a missing run. Recheck the status once
+          // if polling has finished, without triggering another preview GET.
+          if (!busy(run)) checkStatus(n => n + 1);
           void savedCase(run, current.id, detailKey).then(item => {
             if (ac.signal.aborted) return;
             setPreview({key: detailKey, item});
-            setArchived(true);
-            // The server may still have the run but be missing a single case.
-            // Leave Retry manual to avoid re-requesting that case in a loop.
-            setConnection('Showing the saved case because the server copy is unavailable.');
-          }).catch(() => { if (!ac.signal.aborted) setPreviewError(message(err)); });
+            setPreviewError('Showing the saved preview for this case (HTTP 404).');
+          }).catch(() => {
+            if (!ac.signal.aborted) setPreviewError('This case has no available preview (HTTP 404).');
+          });
         } else setPreviewError(message(err));
       });
     return () => ac.abort();
@@ -557,7 +573,7 @@ export function useWorkflow(
   }
 
   return {
-    archived, missing, forget, restore, backup,
+    archived, missing, reconnecting: !!connection, forget, restore, backup,
     config, run, id, open, submit, cancel, recent, clearRecent: () => saveRecent([]),
     options, setOptions, inputs, setInputs, attach, profiles, setProfiles, remember, setRemember,
     useBase, setUseBase, running, pending, locked, sendingLabel, current, select,

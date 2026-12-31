@@ -20,11 +20,13 @@ from pymatgen.core import Structure
 from app.campaign_structures import checked, flags, parse_poscar
 
 MAX_ZIP = 64 * 1024**2
+# Studio's build_job counts *all* submitted files, including case.json.
+_MAX_INPUT_FILES = 6_000
 # Leave room for the original, final and selected POSCARs in a result.
 # Budget ~1 KiB per plan entry and ~2 KiB per results entry. Actual
 # download sizes depend on Studio and are still checked on receipt.
 _TARGET_BYTES = 20 * 1024**2
-_TARGET_CASES = 3_900
+_TARGET_CASES = _MAX_INPUT_FILES // 2
 SELECTED = {"relaxed", "low energy", "diversity"}
 
 
@@ -46,6 +48,49 @@ def files_for(cases: Mapping[str, dict], cell: str) -> dict[str, str]:
 
 Notify = Callable[[str, str | None], None]
 Stop = Callable[[], None]
+
+
+class StudioHTTPError(httpx.HTTPStatusError):
+    """An HTTP failure with a user-safe message, independent of the server body."""
+
+    def __init__(self, response: httpx.Response, phase: str) -> None:
+        status = response.status_code
+        method = "POST" if phase == "upload" else "GET"
+        if status in (401, 403):
+            hint = "Check access to the private Studio service and its session."
+        elif status == 404 and phase in ("poll", "download"):
+            hint = "Check whether Studio restarted or the job is missing before resubmitting."
+        elif status == 404 or response.is_redirect:
+            hint = "Check that the private service URL points to Gaudi Studio."
+        elif phase == "upload" and status in (400, 413, 422):
+            hint = (
+                "Check Studio's 6,000-file and 64 MiB limits, model and cell settings."
+            )
+        elif phase == "upload":
+            hint = "Check Studio before resubmitting. JARVIS did not retry this upload."
+        else:
+            hint = "Check the Studio service and job log."
+        super().__init__(
+            f"Studio {phase} failed ({method} HTTP {status}). {hint}",
+            request=response.request,
+            response=response,
+        )
+
+
+class StudioTransportError(httpx.HTTPError):
+    """An upload may already have started even when the connection failed."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Studio upload (POST) lost its connection. Check Studio before resubmitting. "
+            "The job may already be running."
+        )
+
+
+def _checked(response: httpx.Response, phase: str) -> httpx.Response:
+    if not response.is_success:
+        raise StudioHTTPError(response, phase)
+    return response
 
 
 def _client() -> httpx.Client:
@@ -73,17 +118,18 @@ def _retry_read[T](
         stop()
         try:
             return read()
-        except httpx.HTTPStatusError as exc:
+        except StudioHTTPError as exc:
             if not exc.response.is_server_error and exc.response.status_code not in (
                 408,
                 429,
             ):
                 raise
+            reason = str(exc)
         except (httpx.UnsupportedProtocol, httpx.LocalProtocolError):
             raise
         except httpx.TransportError:
-            pass
-        notify(f"Gaudi · reconnecting to Studio in {delay}s", job)
+            reason = "Studio connection lost."
+        notify(f"Gaudi · {reason} · reconnecting in {delay}s", job)
         _wait(delay, stop)
         delay = min(delay * 2, 30)
 
@@ -101,7 +147,13 @@ def _encode(data: dict) -> bytes:
 
 def _payload(cases: Mapping[str, dict], options: dict) -> bytes:
     data = {k: options[k] for k in ("mode", "cell", "model", "batch", "fmax", "keep")}
-    data.update(files=files_for(cases, options["cell"]), steps=1000, chips=1)
+    files = files_for(cases, options["cell"])
+    if len(files) > _MAX_INPUT_FILES:
+        raise ValueError(
+            f"Studio upload has {len(files):,} files. Split it into batches of "
+            f"at most {_MAX_INPUT_FILES:,} files."
+        )
+    data.update(files=files, steps=1000, chips=1)
     return _encode(data)
 
 
@@ -131,10 +183,17 @@ def submissions(
     overhead = len(_payload({}, options)) - 1
     used = overhead
     chunks: list[list[str]] = []
-    groups: dict[tuple[str, str], tuple[list[str], int]] = {}
+    used_files = 0
+    groups: dict[tuple[str, str], tuple[list[str], int, int]] = {}
 
-    def append(ids: list[str], cost: int) -> None:
-        nonlocal used
+    def append(ids: list[str], cost: int, count: int) -> None:
+        nonlocal used, used_files
+        if count > _MAX_INPUT_FILES:
+            raise ValueError(
+                f"One screening family and composition needs {count:,} files. "
+                f"Studio accepts at most {_MAX_INPUT_FILES:,} files per upload. "
+                "Use Pre-relax all or reduce that group's orderings."
+            )
         if overhead + cost > MAX_ZIP:
             if screen:
                 raise ValueError(
@@ -145,28 +204,32 @@ def submissions(
         if (
             not chunks
             or used + cost > target
+            or used_files + count > _MAX_INPUT_FILES
             or len(chunks[-1]) + len(ids) > _TARGET_CASES
         ):
             chunks.append([])
             used = overhead
+            used_files = 0
         chunks[-1].extend(ids)
         used += cost
+        used_files += count
 
     for cid, case in cases.items():
         if stop:
             stop()
-        cost = len(_encode(files_for({cid: case}, options["cell"]))) - 1
+        files = files_for({cid: case}, options["cell"])
+        cost = len(_encode(files)) - 1
         if screen:
             key = _screen_key(case)
-            ids, size = groups.get(key, ([], 0))
+            ids, size, count = groups.get(key, ([], 0, 0))
             ids.append(cid)
-            groups[key] = ids, size + cost
+            groups[key] = ids, size + cost, count + len(files)
         else:
-            append([cid], cost)
-    for ids, size in groups.values():
+            append([cid], cost, len(files))
+    for ids, size, count in groups.values():
         if stop:
             stop()
-        append(ids, size)
+        append(ids, size, count)
     # Preserve the exact file order of an unsplit request.
     return [list(cases)] if len(chunks) == 1 else chunks
 
@@ -179,7 +242,7 @@ def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> by
         raise ValueError("Batch exceeds Studio's 64 MiB upload limit, split the run.")
     with _client() as client:
         page = _retry_read(
-            lambda: client.get("").raise_for_status().text, None, notify, stop
+            lambda: _checked(client.get(""), "session").text, None, notify, stop
         )
         match = re.search(
             r"""const\s+session\s*=\s*["']([a-zA-Z0-9_-]{16,100})["']""", page
@@ -191,14 +254,17 @@ def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> by
         delay = 4
         while True:
             stop()
-            response = client.post(
-                "runs",
-                headers={
-                    "X-Studio-Session": match[1],
-                    "Content-Type": "application/json",
-                },
-                content=payload,
-            )
+            try:
+                response = client.post(
+                    "runs",
+                    headers={
+                        "X-Studio-Session": match[1],
+                        "Content-Type": "application/json",
+                    },
+                    content=payload,
+                )
+            except httpx.RequestError:
+                raise StudioTransportError() from None
             if (
                 response.status_code != 409
                 or "already running" not in response.text.lower()
@@ -207,7 +273,7 @@ def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> by
             notify("Waiting for the current Studio batch", None)
             _wait(delay, stop)
             delay = min(delay * 2, 30)
-        job = response.raise_for_status().json()["id"]
+        job = _checked(response, "upload").json()["id"]
         del payload, response
         _check_job(job)
         notify("Gaudi · starting", job)
@@ -239,13 +305,13 @@ def _monitor(
     path = f"runs/{job}"
 
     def status() -> dict:
-        return client.get(path).raise_for_status().json()
+        return _checked(client.get(path), "poll").json()
 
     def download() -> bytes:
         # Start from byte zero on every attempt, discarding any interrupted stream.
         result = bytearray()
         with client.stream("GET", f"{path}/download") as response:
-            response.raise_for_status()
+            _checked(response, "download")
             for chunk in response.iter_bytes():
                 stop()
                 result.extend(chunk)

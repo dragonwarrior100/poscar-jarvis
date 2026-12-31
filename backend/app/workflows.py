@@ -178,6 +178,9 @@ class Cancelled(Exception):
 
 
 def _message(exc: Exception) -> str:
+    if isinstance(exc, (gaudi.StudioHTTPError, gaudi.StudioTransportError)):
+        # Only these wrappers construct their message entirely from trusted text.
+        return str(exc)
     if isinstance(exc, (ValueError, TimeoutError)) and not isinstance(
         exc, json.JSONDecodeError
     ):
@@ -799,7 +802,9 @@ class Campaign:
                     + _message(exc)
                 )
                 self.activity(
-                    "Gaudi Studio", f"Batch {number}/{len(parts)} failed", "error"
+                    "Gaudi Studio",
+                    f"Batch {number}/{len(parts)} failed. {_message(exc)}",
+                    "error",
                 )
                 break
         if meta and output:
@@ -819,6 +824,8 @@ class Campaign:
         imported = (self.folder / "import.zip").exists()
         if imported or req.restage or (prior and req.text.lower() == "repeat plan"):
             plan = prior
+            if plan:
+                material_tools.record_grid_notes(plan)
             self.activity("Local planner", "Reused the saved plan")
             for key in ("alloy_request", "choices"):
                 if key in parent:
@@ -984,12 +991,11 @@ class Campaign:
             raise
         except Exception as exc:  # noqa: BLE001 - preserve originals on a Studio failure
             self.partial = True
-            self.activity(
-                "Gaudi Studio",
-                "Could not validate Studio results. Check run notes.",
-                "error",
-            )
-            self.note(_message(exc))
+            message = _message(exc)
+            if part := self.state.get("studio_part"):
+                message = f"Batch {part}. {message}"
+            self.activity("Gaudi Studio", message, "error")
+            self.note(message)
             self.note(
                 "No VASP starts staged. The original Studio inputs are available in the ZIP."
             )
@@ -1024,6 +1030,8 @@ class Campaign:
             "Prepare VASP",
             f"{ready:,} starts prepared"
             if ready
+            else "No verified Studio results. Original inputs are in the export."
+            if advanced and not results
             else "No starts staged. See run notes and cases.",
             "ok" if ready else "error",
         )
@@ -1061,7 +1069,7 @@ class Campaign:
             self.note(
                 "Provisional cutoff. Check the actual PAW ENMAX values on the cluster."
             )
-        if advanced:
+        if advanced and results:
             self.note(
                 "MLIP energies are comparable only within each group. Confirm rankings in DFT."
             )
@@ -1073,7 +1081,11 @@ class Campaign:
         # the archive is committed, keeping the running entry on failure.
         terminal = {
             "status": "partial" if self.partial else "complete",
-            "stage": f"{ready} VASP starts prepared",
+            "stage": (
+                "Studio results unavailable · original inputs saved"
+                if advanced and not results
+                else f"{ready} VASP starts prepared"
+            ),
             "tool_activity": [
                 *self.state["tool_activity"][:-1],
                 {"tool": "Export ZIP", "status": "ok", "detail": "Archive ready"},

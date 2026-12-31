@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from app import gaudi
+from app import alloy_sweep, gaudi
 
 from .test_workflows import OPTIONS, RAW
 
@@ -116,3 +116,52 @@ def test_cancel_before_loading_the_whole_batch() -> None:
     with pytest.raises(InterruptedError):
         gaudi.submissions(cases, OPTIONS, stop)
     assert cases.reads == 3
+
+
+def test_16_site_quinary_screening_respects_studio_file_limit() -> None:
+    # Transport reads the species/count headers. Include both orderings
+    # except for the pure endpoints, whose duplicate never reaches Studio.
+    cases = {}
+    rows = alloy_sweep.composition_rows(("Fe", "Ni", "Zn", "Cr", "Co"), 16)
+    for i, fractions in enumerate(rows):
+        case = _case(
+            " ".join(fractions),
+            " ".join(str(int(f * 16)) for f in fractions.values()),
+        )
+        cases[f"c{2 * i + 1:04}"] = case
+        if len(fractions) > 1:
+            cases[f"c{2 * i + 2:04}"] = case
+    assert len(cases) == 9_685
+    parts = gaudi.submissions(cases, OPTIONS)
+    assert len(parts) == 4
+    assert [cid for part in parts for cid in part] == list(cases)
+    owners = {}
+    for n, part in enumerate(parts):
+        payload = gaudi._payload({cid: cases[cid] for cid in part}, OPTIONS)
+        assert len(json.loads(payload)["files"]) == 2 * len(part) <= 6_000
+        for cid in part:
+            group = (int(cid[1:]) - 1) // 2
+            assert owners.setdefault(group, n) == n
+    assert len(owners) == 4_845
+
+
+def test_hard_file_boundary_includes_case_json_and_single_groups() -> None:
+    cases = {f"c{i:04}": _case() for i in range(3000)}
+    assert gaudi.submissions(cases, OPTIONS) == [list(cases)]
+    assert len(json.loads(gaudi._payload(cases, OPTIONS))["files"]) == 6000
+    cases["extra"] = _case()
+    with patch.object(gaudi, "_client") as client:
+        with pytest.raises(ValueError, match="screening family.*6,002.*6,000"):
+            gaudi.submissions(cases, OPTIONS)
+        assert [len(p) for p in gaudi.submissions(cases, RELAX)] == [3000, 1]
+        with pytest.raises(ValueError, match="6,002.*6,000"):
+            gaudi.run(cases, RELAX, lambda *_: None, lambda: None)
+        client.assert_not_called()
+
+
+def test_count_real_files_independently_of_soft_case_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = {str(i): _case(family=str(i)) for i in range(4)}
+    monkeypatch.setattr(gaudi, "_MAX_INPUT_FILES", 7)
+    assert gaudi.submissions(cases, OPTIONS) == [["0", "1", "2"], ["3"]]
