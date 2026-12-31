@@ -91,6 +91,10 @@ Unit tests use fixtures (no network). Phase 4 evaluation (LLM accuracy) runs ins
 
 ---
 
+## Voyager preview
+
+Paste [POSCAR-JARVIS-Voyager.yaml](k8s/preview/POSCAR-JARVIS-Voyager.yaml) in the private Voyager project. It pulls the tested GitHub Container Registry preview image on startup. See the [preview instructions](WORKFLOWS.md#run-the-test-version-beside-your-existing-app) for private access, connection tests and refresh steps. The commands below update production.
+
 ## Deploy loop
 
 Because the deployment uses `imagePullPolicy: Always`, updates are simple:
