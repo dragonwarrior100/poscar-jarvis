@@ -647,6 +647,7 @@ def config() -> dict:
     return {
         "mock": _mock(),
         "gaudi": bool(gaudi.service()),
+        "auto_screen": os.getenv("WORKFLOW_DEFAULT_MODE", "screen") == "screen",
         "planner": workflow_ai.PLANNER,
         "embedding": os.getenv("WORKFLOW_EMBEDDING", "qwen3-embedding-8b"),
         "limit": LIMIT,

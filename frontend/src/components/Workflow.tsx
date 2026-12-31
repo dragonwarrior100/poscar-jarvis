@@ -139,6 +139,95 @@ function Potentials({settings, change}: {settings: Settings; change: (patch: Par
   );
 }
 
+type Check = { name: string; status: 'ok' | 'error' | 'skipped'; detail: string };
+type CheckReport = { mode: 'live' | 'mock'; checks: Check[] };
+
+// Only the check endpoint's public fields belong in a report. Never include
+// raw errors, response bodies, settings, uploads or the current request.
+function checkText(text: string) {
+  return text.replace(/\s+/g, ' ').trim()
+    .replace(/https?:\/\/\S+|bearer\s+\S+|(?:key|token|secret|password)\s*[:=]\s*\S+|[\w-]{32,}/gi, '[redacted]')
+    .slice(0, 300);
+}
+
+function ConnectionChecks({mock}: {mock: boolean}) {
+  const [report, setReport] = useState<CheckReport | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [copy, setCopy] = useState<'ready' | 'copied' | 'manual'>('ready');
+  const summary = report ? [
+    `POSCAR-JARVIS connection checks · ${report.mode}`,
+    ...report.checks.map(c => `[${c.status}] ${c.name} · ${c.detail}`),
+  ].join('\n') : '';
+
+  async function test() {
+    setChecking(true);
+    setFailed(false);
+    setReport(null);
+    setCopy('ready');
+    try {
+      const res = await fetch('/api/workflows/checks', {
+        method: 'POST', cache: 'no-store', headers: { 'X-Jarvis-Check': '1' },
+      });
+      if (!res.ok) throw new Error();
+      const {mode, checks}: CheckReport = await res.json();
+      if (!['live', 'mock'].includes(mode) || !Array.isArray(checks) || !checks.length) throw new Error();
+      setReport({mode, checks: checks.map(({name, status, detail}) => {
+        if (!['ok', 'error', 'skipped'].includes(status)) throw new Error();
+        return {name: checkText(name), status, detail: checkText(detail)};
+      })});
+    } catch {
+      setFailed(true);
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function copySummary() {
+    try {
+      await navigator.clipboard.writeText(summary);
+      setCopy('copied');
+    } catch {
+      setCopy('manual');
+    }
+  }
+
+  return (
+    <details>
+      <summary className={drawer}>Connection checks</summary>
+      <div className="space-y-3 pb-4">
+        <p>{mock ? 'Mock mode skips live API calls.' : 'Testing makes small live API calls.'} No HPU or Slurm jobs are started.</p>
+        <button type="button" className={action} disabled={checking} onClick={test}>
+          {checking ? 'Checking…' : 'Test connections'}
+        </button>
+        {failed && <p role="alert" className="text-rose-300">Couldn’t load checks. Verify the backend and try again.</p>}
+        {report && <div className="space-y-2" aria-live="polite">
+          <div className={row}>
+            <span className={report.mode === 'mock' ? 'text-amber-300' : 'text-cyan-300'}>
+              {report.mode === 'mock' ? 'Mock results' : 'Live results'}
+            </span>
+            <button type="button" className={link} onClick={copySummary}>
+              {copy === 'copied' ? 'Copied ✓' : 'Copy summary'}
+            </button>
+          </div>
+          {copy === 'manual' && <textarea readOnly className={control} rows={4} value={summary}
+            aria-label="Select and copy summary" onFocus={e => e.currentTarget.select()} />}
+          {report.checks.map((check, i) => (
+            <div key={i} className="break-words border-t border-neutral-800 pt-2">
+              <div className={row}>
+                <span className="min-w-0 text-neutral-200">{check.name}</span>
+                <span className={`font-mono text-[11px] uppercase ${check.status === 'ok' ? 'text-cyan-300'
+                  : check.status === 'error' ? 'text-rose-300' : 'text-amber-200'}`}>{check.status}</span>
+              </div>
+              <p>{check.detail}</p>
+            </div>
+          ))}
+        </div>}
+      </div>
+    </details>
+  );
+}
+
 function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
   const { config, options: o, inputs } = w;
   const s = o.settings;
@@ -199,6 +288,7 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
             <NumberInput label="Force · eV/Å" min={0.005} max={1} step="any" value={o.fmax} change={fmax => update({fmax})}/>
             <NumberInput label="Batch size" max={16} value={o.batch} change={batch => update({batch})}/>
           </div>
+          <p>Relaxation stops at the force target or after 1,000 FIRE steps.</p>
           {o.mode === 'screen' && <NumberInput label="Keep per comparison group" max={100} value={o.keep} change={keep => update({keep})}/>}
         </>}
       </div>
@@ -243,6 +333,7 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
           <p>The seed is recorded with each run.</p>
         </div>
       </details>
+      {config && <ConnectionChecks mock={config.mock}/>}
     </fieldset>
   );
 }

@@ -3,6 +3,7 @@ import type { BuildResult, Intent } from './api';
 
 export interface WorkflowConfig {
   gaudi: boolean;
+  auto_screen?: boolean;
   mock: boolean;
   planner: string;
   embedding: string;
@@ -189,7 +190,7 @@ export function useWorkflow(
       if (ac.signal.aborted) return;
       setConnection('');
       setConfig(data);
-      setOptions(prev => ({ ...prev, mode: data.gaudi ? 'screen' : 'off' }));
+      setOptions(prev => ({ ...prev, mode: data.gaudi && data.auto_screen !== false ? 'screen' : 'off' }));
     }).catch(err => {
       if (!ac.signal.aborted) setConnection(message(err));
     });
@@ -271,7 +272,7 @@ export function useWorkflow(
     setUseBase(false);
     select('');
     hydrated.current = '';
-    if (!next) setOptions({...DEFAULTS, mode: config?.gaudi ? 'screen' : 'off'});
+    if (!next) setOptions({...DEFAULTS, mode: config?.gaudi && config.auto_screen !== false ? 'screen' : 'off'});
     setId(next);
     if (created) saveRecent([next, ...recent.filter(item => item !== next)].slice(0, 40));
   }

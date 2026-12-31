@@ -136,6 +136,7 @@ def _chat_completion(
     allow_transport_retries: bool = True,
     reasoning_effort: str | None = None,
     model: str | None = None,
+    timeout_s: float | None = None,
 ) -> str:
     """POST one chat completion, return the assistant content text.
 
@@ -148,6 +149,7 @@ def _chat_completion(
     Every attempt is logged with model, elapsed seconds and attempt number.
     """
     selected_model = model or VOYAGER_MODEL
+    request_timeout = timeout_s or _TIMEOUT_S
     url = VOYAGER_BASE_URL.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
         "model": selected_model,
@@ -169,7 +171,7 @@ def _chat_completion(
             time.sleep(_BACKOFF_S * 2 ** (attempt - 1))
         start = time.monotonic()
         try:
-            with httpx.Client(timeout=_TIMEOUT_S) as client:
+            with httpx.Client(timeout=request_timeout) as client:
                 response = client.post(url, headers=_headers(), json=payload)
         except httpx.TimeoutException as exc:
             elapsed = time.monotonic() - start
@@ -179,7 +181,7 @@ def _chat_completion(
             )
             raise LLMError(
                 f"voyager timed out after {elapsed:.1f} s "
-                f"(model={selected_model}, timeout={_TIMEOUT_S} s)"
+                f"(model={selected_model}, timeout={request_timeout} s)"
             ) from exc
         except httpx.HTTPError as exc:
             elapsed = time.monotonic() - start
@@ -222,6 +224,7 @@ def _chat_completion(
                 want_json=False,
                 allow_transport_retries=allow_transport_retries,
                 model=selected_model,
+                timeout_s=timeout_s,
                 reasoning_effort=reasoning_effort,
             )
         if (
@@ -239,6 +242,7 @@ def _chat_completion(
                 want_json=want_json,
                 allow_transport_retries=allow_transport_retries,
                 model=selected_model,
+                timeout_s=timeout_s,
                 reasoning_effort=None,
             )
         if response.status_code not in _RETRY_STATUS:

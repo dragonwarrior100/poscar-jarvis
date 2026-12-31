@@ -55,6 +55,14 @@ def _init() -> None:
     if DEV_MOCK:
         _s3 = None
         return
+    # A pilot can start without its workspace Secret. Do not silently switch
+    # partial credentials to the default AWS endpoint or a fallback bucket.
+    if os.getenv("S3_REQUIRE_WORKSPACE") == "1" and not all(
+        os.getenv(key, "").strip()
+        for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL", "S3_BUCKET")
+    ):
+        _s3 = None
+        return
     try:
         import boto3
         from botocore.config import Config
@@ -220,10 +228,12 @@ def diagnostics() -> dict:
 
     def _probe() -> None:
         _s3.put_object(Bucket=_bucket(), Key=k, Body=payload)
-        got_ = _s3.get_object(Bucket=_bucket(), Key=k)["Body"].read()
-        if got_ != payload:
-            raise RuntimeError("read-back mismatch")
-        _s3.delete_object(Bucket=_bucket(), Key=k)
+        try:
+            got_ = _s3.get_object(Bucket=_bucket(), Key=k)["Body"].read()
+            if got_ != payload:
+                raise RuntimeError("read-back mismatch")
+        finally:
+            _s3.delete_object(Bucket=_bucket(), Key=k)
 
     # Whole probe (put + read-back + delete) under one wall-clock budget;
     # _with_timeout already logs the sanitized failure type name.

@@ -18,6 +18,39 @@ Open [localhost:8000](http://localhost:8000). The [development instructions](REA
 3. Type **use 3 orderings**. The new revision requests 15 cases and prepares 11 distinct inputs. Use **Previous revision** to branch from an earlier result. Empty-command **Rerun** uses the stored plan and current settings, skipping the planner. It can launch a new Studio job.
 4. Download **Export ZIP**. Mock mode has no live AI, paper retrieval, Materials Project or HPU calls. It also accepts uploaded VASP 5/6 POSCARs unchanged and can verify Studio results supplied manually. Arbitrary English edits require Voyager.
 
+## Run the test version beside your existing app
+
+Use **POSCAR-JARVIS-Voyager-Test.yaml** in a trusted, access-controlled project. It contains private app code but no API key values. It uses the published Python runtime by digest and mounts this branch's compiled UI and backend from four versioned ConfigMaps. It installs nothing at startup. You do not have to merge, build an image, or change your current Deployment.
+
+1. Connect to the ASU VPN. In Voyager, select the Kubernetes project and namespace that hold `materials-project-keys`, `s3-workspace` and, for automatic pre-relaxation, the `gaudi-studio-web` Service.
+2. Create a **new** workload using **YAML Manifest**. Paste the entire file, including all the document separators. Validate and deploy. The Deployment and Service are both named `poscar-jarvis-test`. The app requests CPU and memory only. Keep the Studio deployment separate.
+3. Open the test Service on port **8888** using the private application link. If the portal has no link and you have kubectl access, run the port-forward below and open [localhost:8888](http://localhost:8888). The app has no built-in login. Use an isolated project with restricted network access. Do not expose this Service publicly.
+4. Select **Workflow → Connection checks → Test connections**. Check for **Live results**. **Present** only confirms a Secret value was injected. The next rows test the actual services. **Copy summary** gives the check results without the prompt or credentials.
+5. Leave **Gaudi MLIP** on **Skip** and turn literature review off for the first request. Try “Use Materials Project mp-149 to make a 2×2×2 supercell of bulk silicon. Prepare one VASP relaxation.” Inspect the structure and VASP tab. Turn on literature review and rerun to check the returned references.
+6. When Studio is ready, select **Pre-relax all**, **Fixed cell**, a force target of **0.03 eV/Å**, and **Rerun** on the one-case plan. This starts actual Gaudi work. The cap is 1,000 FIRE steps, with early stopping on convergence. Verify the force, geometry and convergence status before VASP. **Export ZIP** before deleting or replacing the pod. Workflow history lives in its temporary volume. No Slurm job is submitted by the app.
+
+```bash
+kubectl -n YOUR_NAMESPACE port-forward service/poscar-jarvis-test 8888:8888
+```
+
+The checks make short model requests for Builder, Planner and Research, embed test text when enabled, look up silicon directly through Materials Project, query OpenAlex, check the Studio session page and test a disposable S3 object when storage is configured. They use fixed public inputs and never call the Studio launch or Slurm endpoints. A successful check does not establish scientific accuracy, HPU availability, full-text coverage or model quality. The test deployment uses `/healthz` to keep the UI available if keys are missing. `/readyz` still returns HTTP 503 without both keys.
+
+- **Missing keys** — Confirm the namespace and the `ASU_API_KEY` and `MP_API_KEY` entries of `materials-project-keys`. Restart the test pod after changing Secrets. Never paste values into the chat or manifest.
+- **S3 error** — Check the existing endpoint, bucket, access key ID and secret access key. This pilot falls back to memory if any of those are absent. S3 storage for individual builds does not persist Workflow runs.
+- **Studio unavailable** — Check the separate Studio Service on port 8888. Leave Gaudi on Skip to use manual ZIP transfer.
+- **ImagePullBackOff** — Check private GHCR read access for the namespace and whether the pinned digest is still available. Preserve the existing production app.
+- **Cleanup** — Delete only this test Service, Deployment and the ConfigMaps labeled `app=poscar-jarvis-test`. Keep the Secrets and the Studio Service.
+
+### Rebuild the test manifest
+
+With a clean checkout of this branch and Python 3.12, install the backend dependencies including filelock (pilot tested with 4.7.0), then run the following from the repository root. The script packages tracked backend sources, the local filelock module and license, the staging script and the current frontend build. Keep the output private and outside version control.
+
+```bash
+(cd frontend && npm ci && npm run build)
+python scripts/voyager_preview.py ../POSCAR-JARVIS-Voyager-Test.yaml
+```
+
+
 ## Live setup on Voyager
 
 The supplied [manifest](k8s/deployment.yaml) expects one application replica and two web workers sharing the same local workspace. It uses the existing `materials-project-keys` and `s3-workspace` Secrets. Keep the service private and use a port-forward. Avoid putting secrets in prompts, filenames, scripts or the browser.
@@ -35,9 +68,9 @@ The supplied [manifest](k8s/deployment.yaml) expects one application replica and
 | `GAUDI_TIMEOUT_SECONDS` | Maximum automated HPU wait and polling window, default 21600. |
 | `WORKFLOW_DIR` | Private writable directory, default `/tmp/poscar-jarvis-workflows`. |
 
-Model choices are configurable starting points. Test them on the target account. Missing or incompatible services surface in run notes. The existing diagnostics page checks the core services. It does not validate all workflow models or Studio.
+Model choices are configurable starting points. Test them on the target account. Missing or incompatible services surface in run notes. Use **Workflow → Connection checks** to test all configured workflow services. The older diagnostics page covers only the core services.
 
-The following commands target the existing deployment **after** an approved merge and successful image build on main. Check the cluster context and namespace first. For an isolated preview, use the local container above. The repository's existing image workflow publishes production tags.
+The following commands target the existing deployment **after** an approved merge and successful image build on main. Check the cluster context and namespace first. For a preview, use the separate test manifest or local container above. The repository's existing image workflow publishes production tags.
 
 ```bash
 kubectl config current-context
@@ -48,7 +81,7 @@ kubectl rollout status deployment/poscar-jarvis
 kubectl port-forward service/poscar-jarvis 8000:80
 ```
 
-Leave `DEV_MOCK` unset for live operation. Start with a small known parent and **Skip**, inspect the generated inputs, then test one Studio case. Setting a Studio URL enables **Screen** by default when opening Workflow. Running it dispatches real HPU work. The app never calls Slurm itself.
+Leave `DEV_MOCK` unset for live operation. Start with a small known parent and **Skip**, inspect the generated inputs, then test one Studio case. Setting a Studio URL enables **Screen** by default when opening Workflow unless `WORKFLOW_DEFAULT_MODE=off` is set, as in the test manifest. Running it dispatches real HPU work. The app never calls Slurm itself.
 
 **Storage and privacy.** Requests, attached scripts, revisions, structures, evidence and exports are stored locally in private run directories. The default filesystem is ephemeral and has no automatic expiry. Download important archives before restarting or replacing the pod. For history across restarts, mount a private writable volume supporting file locks at `WORKFLOW_DIR`. Monitor space and remove expired, inactive revision trees by retention policy. Clearing browser history only removes local references. Saving script profiles in browser storage is opt-in. Queue limits are per web worker. If a worker dies, the next status read marks the job interrupted. Check Studio before relaunching.
 

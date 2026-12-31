@@ -24,7 +24,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from app import builder, llm, mp_client, storage, validate, workflows
+from app import builder, llm, mp_client, storage, validate, workflow_checks, workflows
 from app.intent import (
     BoxMoleculeOp,
     Intent,
@@ -52,6 +52,7 @@ app = FastAPI(
     description=f"Natural language to validated VASP POSCAR. Wire contract v{API_VERSION}.",
 )
 
+app.include_router(workflow_checks.router)
 app.include_router(workflows.router)
 _DOWNLOAD_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="download")
 
