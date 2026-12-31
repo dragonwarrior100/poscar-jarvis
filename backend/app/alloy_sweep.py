@@ -1,4 +1,4 @@
-"""Count and page conventional FCC substitution sweeps without a model call."""
+"""Generate conventional FCC substitution sweeps without a model call."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from itertools import islice
 
 from app.intent import ELEMENTS, Intent, Source, SupercellOp
-from app.workflow_ai import LIMIT, Plan, Series
+from app.workflow_ai import Plan, Series
 
 # Match only a simple bulk request. Modifiers such as a surface, custom lattice,
 # minimum concentration, or a site constraint belong to the general planner.
@@ -81,7 +81,7 @@ def _parse(text: str) -> Grid | None:
     ):
         return None
     grid = Grid((int(m[1]), int(m[2]), int(m[3])), host, elements, int(m[6] or 1))
-    return grid if 0 < grid.sites <= 128 and 1 <= grid.replicas <= LIMIT else None
+    return grid if 0 < grid.sites <= 128 and grid.replicas >= 1 else None
 
 
 def resolve(text: str, parent: dict) -> tuple[Plan, dict] | None:
@@ -94,14 +94,6 @@ def resolve(text: str, parent: dict) -> tuple[Plan, dict] | None:
     if grid is None:
         return None
     sites, reps = grid.sites, grid.replicas
-    count = grid.count(sites)
-    page_size = LIMIT // reps
-    pages = math.ceil(count / page_size)
-    description = (
-        f"{sites} sites in a conventional {grid.host} FCC supercell. Including pure endpoints, "
-        f"{count:,} compositions × {reps} orderings = {count * reps:,} requests before deduplication. "
-        f"Limit {LIMIT} per run."
-    )
     context = {"alloy_request": source, "choices": []}
     units = sites
     page = 1
@@ -118,32 +110,13 @@ def resolve(text: str, parent: dict) -> tuple[Plan, dict] | None:
                 ), context
             units = round(1 / step)
         page = int(choice[2] or 1)
-    elif pages > 1:
-        alternatives = ["Full batch 1"]
-        examples = []
-        for n in (4, 2):
-            if grid.count(n) <= page_size:
-                alternatives.append(f"{100 // n}% steps")
-                examples.append(
-                    f"{100 // n}% steps for {grid.count(n) * reps} requests"
-                )
-        context["choices"] = alternatives
-        options = ", or ".join([f"Full batch 1 of {pages}", *examples])
-        return Plan(
-            question=f"{description} Choose {options}. Each batch runs separately."
-        ), context
-
-    pages = math.ceil(grid.count(units) / page_size)
+    # Honor explicitly requested legacy batch numbers for saved campaigns.
+    total = grid.count(units)
     label = "Full" if units == sites else f"{100 / units:g}% steps"
-    if page < 1 or page > pages:
-        return Plan(
-            question=f"Choose a batch from 1 to {pages} for this grid."
-        ), context
-    if (not choice or not choice[2]) and pages > 1:
-        context["choices"] = [f"{label} batch 1"]
-        return Plan(
-            question=f"{label} gives {grid.count(units) * reps:,} requests. Choose a batch from 1 to {pages}."
-        ), context
+    page_size = max(1, 256 // reps) if choice and choice[2] else total
+    pages = math.ceil(total / page_size)
+    if not 1 <= page <= pages:
+        return Plan(question=f"Choose a batch from 1 to {pages}, or request the full grid."), context
     offset = (page - 1) * page_size
     rows = islice(_counts(units, len(grid.elements)), offset, offset + page_size)
     mixes = [

@@ -389,9 +389,7 @@ export function WorkflowSidebar({w, baseFormula, open}: {
       <div className="space-y-2 border-b border-neutral-800 px-4 py-3">
         <div className={row}>
           <h2 className="font-mono text-[11px] uppercase tracking-[0.25em] text-cyan-400">Workflow</h2>
-          {w.config && <span className={w.config.mock ? 'text-amber-300' : 'text-neutral-400'}>
-            {(run?.mock ?? w.config.mock) ? 'Mock mode' : w.config.limit + ' case limit'}
-          </span>}
+          {(run?.mock ?? w.config?.mock) && <span className="text-amber-300">Mock mode</span>}
         </div>
         {w.recent.length > 0 && <div className={row}>
           <select className={control} aria-label="Recent workflows" value={w.id} disabled={w.pending}
@@ -641,7 +639,7 @@ export function WorkflowStart({w, fill}: {w: Workflow; fill: (text: string) => v
         {!w.inputs.length && !w.useBase && <div className="flex flex-wrap gap-2">
           <button type="button" className={action}
             onClick={() => fill('Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.')}>
-            Size a FeNiZnCr sweep · 2×2×2 FCC
+            Build a FeNiZnCr sweep · 2×2×2 FCC
           </button>
           <StackExample fill={fill}/>
         </div>}

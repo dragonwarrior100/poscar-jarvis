@@ -8,7 +8,6 @@ export interface WorkflowConfig {
   mock: boolean;
   planner: string;
   embedding: string;
-  limit: number;
 }
 export interface Profile {
   name: string;
@@ -158,8 +157,7 @@ async function savedCase(run: Run, cid: string, key: string): Promise<Detail> {
   return item;
 }
 
-// Copy small pages after the server finishes so a 256-case batch does not
-// require 256 parallel requests or a single very large browser transaction.
+// Copy previews in small pages to keep browser transactions bounded.
 const saving = new Map<string, AbortController>();
 async function cacheRun(run: Run): Promise<string> {
   const {id, cases, updated} = run;
@@ -504,7 +502,6 @@ export function useWorkflow(
         setProfiles(prev => [...prev, ...incoming]);
         return;
       }
-      if (files.length > (config?.limit ?? 0)) throw new Error('Too many structures in this batch.');
       if (files.some(f => f.size > 500000)) throw new Error('Keep each POSCAR under 500 kB.');
       if (files.reduce((total, f) => total + f.size, 0) > 32 * 1024 ** 2)
         throw new Error('Upload structure files in batches smaller than 32 MiB.');

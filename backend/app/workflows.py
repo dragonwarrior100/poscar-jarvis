@@ -27,7 +27,7 @@ from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from app import alloy_sweep, gaudi, literature, llm, vasp_prep, workflow_ai
 from app import campaign_structures as structures
 from app.intent import Intent, IntentV2
-from app.workflow_ai import LIMIT, Plan, Strict
+from app.workflow_ai import Plan, Strict
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 log = logging.getLogger(__name__)
@@ -38,7 +38,7 @@ PLANNING = ThreadPoolExecutor(max_workers=1, thread_name_prefix="planner")
 PLAN_TIMEOUT = 90.0
 RESEARCH = ThreadPoolExecutor(max_workers=1, thread_name_prefix="literature")
 ID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
-CASE = Annotated[str, StringConstraints(pattern=r"^c[0-9]{4}$")]
+CASE = Annotated[str, StringConstraints(pattern=r"^c[0-9]{4,}$")]
 ACTIVE = {"queued", "running"}
 STAGER = Path(__file__).resolve().parents[2] / "scripts" / "jarvis_stage.py"
 if not STAGER.is_file():
@@ -57,7 +57,7 @@ class Request(Strict):
     text: str = Field(min_length=1, max_length=4000)
     parent_id: ID | None = None
     base: Intent | IntentV2 | None = None
-    inputs: list[Upload] = Field(default_factory=list, max_length=LIMIT)
+    inputs: list[Upload] = Field(default_factory=list)
     seed: int | None = Field(default=None, ge=0, lt=2**32)
     mode: Literal["off", "screen", "relax"] = "off"
     cell: Literal["fixed", "bulk"] = "fixed"
@@ -360,7 +360,7 @@ class Campaign:
                 retry_mix = self.state.get("alloy_request") and len(item.fractions) > 1
                 for attempt in range(8 if retry_mix else 1):
                     self.stop()
-                    seed = (item.seed + attempt * LIMIT) % 2**32
+                    seed = (item.seed + attempt * 256) % 2**32
                     case = factory.build(replace(item, seed=seed))
                     signature = (case["family"], case["poscar"].partition("\n")[2])
                     if signature not in seen:
@@ -388,7 +388,8 @@ class Campaign:
             except Exception as exc:  # noqa: BLE001 - keep per-candidate build errors isolated
                 self.partial = True
                 row.update(status="error", error=_message(exc))
-            self.checkpoint(done=i)
+            if i == 1 or i % 10 == 0 or i == len(rows):
+                self.checkpoint(done=i)
         if not self.cases:
             raise ValueError(
                 "No structures passed validation. Inspect each case and revise the request."
@@ -711,7 +712,6 @@ def config() -> dict:
         "auto_screen": os.getenv("WORKFLOW_DEFAULT_MODE", "screen") == "screen",
         "planner": workflow_ai.PLANNER,
         "embedding": os.getenv("WORKFLOW_EMBEDDING", "qwen3-embedding-8b"),
-        "limit": LIMIT,
     }
 
 
@@ -806,7 +806,7 @@ def case_detail(uid: ID, cid: CASE) -> dict:
 
 
 @router.get("/{uid}/history")
-def history(uid: ID, offset: Annotated[int, Field(ge=0, lt=LIMIT)] = 0) -> dict:
+def history(uid: ID, offset: Annotated[int, Field(ge=0)] = 0) -> dict:
     """Read a small page of final previews. case_detail excludes submit scripts."""
     state = status(uid)
     if state["status"] in ACTIVE:

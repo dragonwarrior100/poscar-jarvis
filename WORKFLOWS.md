@@ -118,13 +118,11 @@ The example puts a 3×3 WS₂ monolayer on a 2×2 α-quartz (001) slab two orien
 
 ### Troubleshoot planning
 
-A failed model call with zero cases precedes structure construction. Check the message in **Run** and use **Edit request** to start a fresh draft. Reattach files and reselect Gaudi if needed. The configured planner can fall back once per attempt to the Builder model on timeouts, temporary service errors or empty responses. For HTTP 401 or 403 check Voyager access and the deployment secret. The per-run case limit is a separate check.
+A failed model call with zero cases precedes structure construction. Check the message in **Run** and use **Edit request** to start a fresh draft. Reattach files and reselect Gaudi if needed. The configured planner can fall back once per attempt to the Builder model on timeouts, temporary service errors or empty responses. For HTTP 401 or 403 check Voyager access and the deployment secret.
 
-**Count a bulk alloy sweep before running it**
+**Run a bulk alloy sweep**
 
-Choose **Size a FeNiZnCr sweep** or enter “Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.” For a first test turn research off and choose **Skip**. This simple bulk FCC request uses a local grid planner and the Ni prototype. It needs no live AI or Materials Project call. A conventional 32-site cell gives 6,545 integer compositions including pure endpoints, or 19,635 requests before deduplication. The application limit is per run. It bounds memory, export size and dispatches.
-
-Select **Full batch 1** and press **Revise** to build the first 85 compositions. Follow the next batch prompt or type **Full batch 2** through **Full batch 77**. One batch runs at a time. For a shorter check, **25% steps** requests 35 compositions with three arrangements (105 attempts). Only one arrangement is possible for each pure endpoint. Exact repeats are skipped. Structures can still be symmetry equivalent. These are unrelaxed starting configurations on the fixed parent lattice.
+Choose **Build a FeNiZnCr sweep** or enter “Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.” For a first test turn research off and choose **Skip**. This simple bulk FCC request uses a local grid planner and the Ni prototype. It needs no live AI or Materials Project call. A conventional 32-site cell gives 6,545 integer compositions including pure endpoints, or 19,635 requests before deduplication. The full grid runs as one workflow. For a shorter check, **25% steps** requests 35 compositions with three arrangements (105 attempts). Only one arrangement is possible for each pure endpoint. Exact repeats are skipped. Structures can still be symmetry equivalent. These are unrelaxed starting configurations on the fixed parent lattice.
 
 Automatic counting supports simple bulk FCC prompts with two to four element symbols, up to 128 sites, and numeric replica counts. Other requests use the general planner. The planning stage shows elapsed time and stops waiting after 90 seconds. A request already sent to the model may still finish upstream.
 
@@ -144,7 +142,7 @@ Automatic counting supports simple bulk FCC prompts with two to four element sym
 
 Inspect the plan and case assumptions in the export. A difficult request may require clarification, an explicit polymorph or a prebuilt parent. Generated slabs retain the host lattice across compositions. Surface plane selection groups host sites within 0.4 Å along +z. Explicit indices are zero-based before POSCAR species grouping. Adsorbates are separate alternatives with a specified anchor and initial height. Molecular orientation and metastability require physical review. The same ordering seed is used for each clean/adsorbed pair. Repeated random draws are not symmetry enumeration or an SQS. Identical generated inputs within a family are skipped. Uploaded duplicates are retained for archive reconciliation.
 
-Limits are 256 requested candidates, 2,000 sites per case and 32 MiB of uploaded POSCAR text per run. Fractions must correspond to integer counts. A 25% substitution on ten sites is rejected. Increase the cell or change the fraction. Amorphous generation, charge-state workflows, NEB, MD and catalytic activity prediction are outside this planner. For complex geometries, use your own ordered parent POSCARs.
+The limits of 2,000 sites per case and 32 MiB of uploaded POSCAR text per run still apply. Fractions must correspond to integer counts. A 25% substitution on ten sites is rejected. Increase the cell or change the fraction. Amorphous generation, charge-state workflows, NEB, MD and catalytic activity prediction are outside this planner. For complex geometries, use your own ordered parent POSCARs.
 
 ## Gaudi and literature
 

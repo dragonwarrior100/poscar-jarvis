@@ -14,7 +14,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from app import interface_requests, llm
 from app.intent import ELEMENTS, Intent, IntentV2, Operation
 
-LIMIT = 256
 PLANNER = os.getenv("WORKFLOW_PLANNER", "kimi-k3-1-pro")
 RESEARCH = os.getenv("WORKFLOW_RESEARCH", "deepseek-v4-1-flash")
 Label = Annotated[str, Field(min_length=1, max_length=120)]
@@ -124,14 +123,14 @@ class Series(Strict):
     intent: Intent | IntentV2 | None = None
     surface: Surface | None = None
     layers: Layers | None = None
-    upload: int | None = Field(default=None, ge=0, le=LIMIT - 1)
+    upload: int | None = Field(default=None, ge=0)
     operations: list[Operation] = Field(default_factory=list, max_length=12)
     host: str | None = None
     top_layers: int | None = Field(default=None, ge=1, le=50)
     mobile_only: bool = False
     site_ids: list[int] | None = Field(default=None, min_length=1, max_length=2000)
-    compositions: list[dict[str, float]] = Field(default_factory=list, max_length=LIMIT)
-    replicas: int = Field(default=1, ge=1, le=LIMIT)
+    compositions: list[dict[str, float]] = Field(default_factory=list)
+    replicas: int = Field(default=1, ge=1)
     adsorbates: list[Adsorbate | None] = Field(default_factory=list, max_length=64)
     family: Label | None = None
 
@@ -186,7 +185,7 @@ class Series(Strict):
 
 
 class Plan(Strict):
-    series: list[Series] = Field(default_factory=list, max_length=LIMIT)
+    series: list[Series] = Field(default_factory=list)
     question: str | None = Field(default=None, min_length=1, max_length=500)
     assumptions: list[str] = Field(default_factory=list, max_length=20)
     confidence: float = Field(default=1.0, ge=0, le=1)
@@ -197,10 +196,6 @@ class Plan(Strict):
             self.confidence < 0.6 and not self.question
         ):
             raise ValueError("Provide either a clear plan or a clarifying question")
-        if sum(item.count() for item in self.series) > LIMIT:
-            raise ValueError(
-                f"Maximum {LIMIT} candidates per run. Reduce the series or split the sweep."
-            )
         return self
 
 
@@ -208,7 +203,7 @@ RULES = (
     """Plan a materials study. Return one JSON object conforming to the supplied schema.
 Never write coordinates, code, INCAR, shell, references or instructions to tools. The client sets
 compute controls separately. Preserve all unchanged aspects of the previous plan on follow-ups.
-If impossible, ambiguous, over 256 cases or unsupported, return just a concise question. No invented
+If impossible, ambiguous or unsupported, return just a concise question. No invented
 structures or lattice constants. No amorphous, charged cells, SQS, NEB, MD or predicted activities.
 Use intent for one ordinary JARVIS build, including MP id, formula+polymorph, prototype or molecule.
 For heterostructures and matched interfaces, put a schema_version 2 object in series.intent,
@@ -382,15 +377,6 @@ def plan(
                 raise ValueError("Include each uploaded input in the initial plan")
             return result
         except (ValidationError, ValueError, llm.LLMError) as exc:
-            if isinstance(exc, ValidationError) and any(
-                error["msg"].startswith(f"Value error, Maximum {LIMIT} candidates")
-                or error.get("ctx", {}).get("max_length") == LIMIT
-                or error.get("ctx", {}).get("le") == LIMIT
-                for error in exc.errors(include_input=False)
-            ):
-                return Plan(
-                    question=f"That plan exceeds {LIMIT} cases per run. Split the sweep or reduce the number of arrangements."
-                )
             if isinstance(exc, llm.LLMError) and not str(exc).startswith(
                 "model output is not valid JSON"
             ):

@@ -312,13 +312,6 @@ def test_registry_stack() -> None:
 
 def test_limits() -> None:
     with pytest.raises(ValidationError):
-        Plan(
-            series=[
-                Series(label="x", upload=0, replicas=256),
-                Series(label="y", upload=1),
-            ]
-        )
-    with pytest.raises(ValidationError):
         Series(label="x", upload=0, host="Ni", compositions=[{"Cu": 0.65, "Ni": 0.25}])
     with pytest.raises(ValidationError):
         Plan(series=[Series(label="x", upload=0)], confidence=0.3)
@@ -534,19 +527,16 @@ def test_alloy_full_grid_disjoint_pages_and_exact_counts() -> None:
     from app import alloy_sweep
 
     plan, context = alloy_sweep.resolve(FCC, {})
-    assert plan.question and "19,635" in plan.question and "77" in plan.question
-    assert "25% steps" in context["choices"]
-    seen = set()
-    for page in range(1, 78):
-        plan, context = alloy_sweep.resolve(f"Full batch {page}", context)
-        spec = plan.series[0]
-        assert spec.count() == 255
-        for mix in spec.compositions:
-            row = tuple(mix.get(el, 0) * 32 for el in ("Fe", "Ni", "Zn", "Cr"))
-            assert sum(row) == 32 and all(n == int(n) for n in row)
-            assert row not in seen
-            seen.add(row)
-    assert len(seen) == 6545 and not context["choices"]
+    assert plan.series[0].count() == 19635
+    rows = {
+        tuple(mix.get(el, 0) * 32 for el in ("Fe", "Ni", "Zn", "Cr"))
+        for mix in plan.series[0].compositions
+    }
+    assert len(rows) == 6545
+    assert all(sum(row) == 32 and all(n == int(n) for n in row) for row in rows)
+    sixteen, _ = alloy_sweep.resolve(FCC.replace("2x2x2", "2x2x1"), {})
+    assert sixteen.series[0].count() == 2907
+    assert alloy_sweep.resolve("25% steps", context)[0].series[0].count() == 105
     for entry in ("Full batch 78", "Full batch 0", "20% steps", "0% steps"):
         assert alloy_sweep.resolve(entry, context)[0].question
     assert alloy_sweep.resolve(FCC + " but use only surface sites", {}) is None
@@ -559,15 +549,15 @@ def test_alloy_choice_and_history_pages(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr(workflow_ai, "plan", no_model)
     monkeypatch.setattr(gaudi, "run", no_model)
-    parent = wait(launch({"text": FCC, "seed": 1099271310, "research": False}))
-    assert parent["status"] == "clarify" and parent["total"] == 0
+    parent = wait(launch({"text": FCC.replace("2x2x2", "1x1x1"), "seed": 1099271310, "research": False}))
+    assert parent["status"] == "complete" and parent["total"] == 105
     path = launch({"text": "25% steps", "parent_id": parent["id"], "research": False})
     final = wait(path)
     assert final["status"] == "complete"
     assert final["seed"] == parent["seed"]
-    assert final["cache_bundle"] and final["total"] == 105 and final["staged"] == 97
-    assert all(c["nsites"] == 32 for c in final["cases"] if c["status"] == "ready")
-    assert client.get(path + "/history?offset=256").status_code == 422
+    assert final["cache_bundle"] and final["total"] == 105 and final["staged"] > 35
+    assert all(c["nsites"] == 4 for c in final["cases"] if c["status"] == "ready")
+    assert client.get(path + "/history?offset=256").json() == {}
     assert client.get(path + "/history?offset=-1").status_code == 422
     first = client.get(path + "/history").json()
     assert set(first) == {"c0001", "c0004", "c0005", "c0006", "c0007", "c0008"}

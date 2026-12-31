@@ -141,7 +141,7 @@ def test_planner_recovery(
     assert message in safe and "SECRET" not in safe
 
 
-def test_limit_is_distinct_from_failed_model(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_planner_accepts_more_than_256_cases(monkeypatch: pytest.MonkeyPatch) -> None:
     def large(*args):
         return {
             "series": [
@@ -155,7 +155,7 @@ def test_limit_is_distinct_from_failed_model(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(workflow_ai, "ask_json", large)
     result = workflow_ai.plan("big grid", None, None, [], None, False)
-    assert "256" in result.question
+    assert result.series[0].count() == 257
     assert "256" not in workflows._message(llm.LLMError("voyager HTTP 403: forbidden"))
 
 
