@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import AnalysisPanel from './AnalysisPanel';
 import type { Options, Profile, Run, Settings, Workflow } from '../workflow';
 
@@ -338,21 +338,46 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
   );
 }
 
+const pageSize = 50;
+
 function Cases({w, run}: {w: Workflow; run: Run}) {
   const [query, setQuery] = useState('');
+  const [page, setPage] = useState(1);
   const q = query.trim().toLowerCase();
-  const cases = run.cases.filter(c => !q || [c.id, c.label, c.formula, c.selection, c.status, c.profile, c.group]
-    .some(x => x?.toLowerCase().includes(q)));
+  // Filter the full sweep but only mount one page of cards in the DOM.
+  const cases = useMemo(() => !q ? run.cases : run.cases.filter(c =>
+    [c.id, c.label, c.formula, c.selection, c.status, c.profile, c.group]
+      .some(x => x?.toLowerCase().includes(q))), [run.cases, q]);
+  const pages = Math.max(1, Math.ceil(cases.length / pageSize));
+  const currentPage = Math.min(page, pages);
+  const offset = (currentPage - 1) * pageSize;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="space-y-2 p-3">
         <input className={control} type="search" placeholder="Filter cases, groups, scripts…" aria-label="Filter cases"
-          value={query} onChange={e => setQuery(e.target.value)} />
-        <p className={small}>{cases.length} of {run.cases.length} cases</p>
+          value={query} onChange={e => {setQuery(e.target.value); setPage(1);}} />
+        <p className={small}>
+          {q ? `${cases.length} matches in ${run.cases.length} cases` :
+            `${run.cases.length} of ${Math.max(run.total, run.cases.length)} cases`}
+        </p>
+        {pages > 1 && <nav aria-label="Case pages" className={row}>
+          <button type="button" className={link} disabled={currentPage === 1}
+            onClick={() => setPage(currentPage - 1)}>← Prev</button>
+          <label className="flex items-center gap-1 font-mono text-[11px] text-neutral-400">
+            Page
+            <input type="number" min={1} max={pages} aria-label="Case page" value={currentPage}
+              className="w-16 rounded border border-neutral-700 bg-neutral-900 px-1 py-1 text-center text-neutral-100 focus:border-cyan-400"
+              onFocus={e => e.currentTarget.select()}
+              onChange={e => setPage(Math.max(1, Math.min(pages, Math.trunc(+e.target.value))))} />
+            / {pages}
+          </label>
+          <button type="button" className={link} disabled={currentPage === pages}
+            onClick={() => setPage(currentPage + 1)}>Next →</button>
+        </nav>}
       </div>
-      <div className="max-h-72 min-h-0 flex-1 overflow-y-auto px-2 pb-3 lg:max-h-none">
+      <div key={currentPage} className="max-h-72 min-h-0 flex-1 overflow-y-auto px-2 pb-3 lg:max-h-none">
         {cases.length === 0 && <p className="p-2 text-xs text-neutral-400">{q ? 'No matching cases.' : run.stage}</p>}
-        {cases.map(c => (
+        {cases.slice(offset, offset + pageSize).map(c => (
           <button key={c.id} onClick={() => w.select(c.id)} type="button" disabled={!c.formula}
             aria-pressed={c.id === w.current?.id} title={c.label}
             className={`mb-1 block w-full rounded border p-2.5 text-left font-mono text-xs leading-relaxed
@@ -472,10 +497,53 @@ function Deck({w}: {w: Workflow}) {
   );
 }
 
+const activityStyle = {
+  running: 'text-cyan-300',
+  ok: 'text-emerald-300',
+  retry: 'text-amber-300',
+  error: 'text-rose-300',
+};
+
+function ToolActivity({events}: {events: Run['tool_activity']}) {
+  const [expanded, setExpanded] = useState(false);
+  if (!events?.length) return null;
+  const latest = events[events.length - 1];
+  const recent = 3;
+  const visible = events.slice(expanded ? 0 : -recent).reverse();
+  return (
+    <section aria-label="Tool activity" className="space-y-2">
+      <div className={row}>
+        <h3 className={small}>Tool activity</h3>
+        <span className="text-[11px] text-neutral-400">Newest first</span>
+      </div>
+      <p role="status" className="sr-only">{latest.tool} · {latest.status} · {latest.detail}</p>
+      <ol className="space-y-3">
+        {visible.map((event, i) => (
+          <li key={events.length - i} className="border-l border-neutral-700 pl-2.5">
+            <div className={row}>
+              <span className="min-w-0 font-medium text-neutral-100">{event.tool}</span>
+              <span className={'shrink-0 font-mono text-[10px] uppercase tracking-widest ' + activityStyle[event.status]}>
+                {event.status}
+              </span>
+            </div>
+            {event.detail && <p className="mt-0.5 text-neutral-400">{event.detail}</p>}
+          </li>
+        ))}
+      </ol>
+      {events.length > recent && <button type="button" aria-expanded={expanded} className={link}
+        onClick={() => setExpanded(!expanded)}>
+        {expanded ? 'Show recent only' : `Show ${events.length - recent} earlier`}
+      </button>}
+    </section>
+  );
+}
+
 function Report({w, run}: {w: Workflow; run: Run}) {
   const { current: c, detail } = w;
+  const [showPlan, setShowPlan] = useState(false);
   return (
     <div className="space-y-4 overflow-y-auto break-words p-4 text-xs leading-relaxed text-neutral-300">
+      <ToolActivity events={run.tool_activity}/>
       {c && <div className="space-y-1">
         <h3 className={small}>{c.id} · {c.status}</h3>
         <p className="text-sm font-semibold text-cyan-200">{c.label}</p>
@@ -501,9 +569,9 @@ function Report({w, run}: {w: Workflow; run: Run}) {
         <h3 className={small}>Run notes</h3>
         {run.notes.map((note, i) => <p className="whitespace-pre-wrap border-l border-amber-300/50 pl-2.5" key={i}>{note}</p>)}
       </div>}
-      {run.plan && <details>
+      {run.plan && <details onToggle={e => setShowPlan(e.currentTarget.open)}>
         <summary className={drawer}>View plan</summary>
-        <pre className={mono}>{JSON.stringify(run.plan, null, 2)}</pre>
+        {showPlan && <pre className={mono}>{JSON.stringify(run.plan, null, 2)}</pre>}
       </details>}
       {!w.archived && !run.studio && ['complete', 'partial'].includes(run.status) && run.cases.some(item => item.formula) &&
         <div className="space-y-3 border-t border-neutral-800 pt-3">
@@ -610,6 +678,7 @@ export function WorkflowFailure({run, edit}: {run: Run; edit: () => void}) {
 }
 
 const stackExample = 'Build a 3x3x1 WS2 monolayer on O-terminated 2x2x2 alpha-quartz (001) with shared strain matching, max strain 3%, exactly 99 atoms, 3.3 Å gap, 20 Å vacuum';
+const sweepExample = 'build a 2x2x2 Ni FCC base structure then replace with FeNiZnCr for all compositions and do 3 arrangements per composition';
 
 export function StackExample({fill}: {fill: (text: string) => void}) {
   return (
@@ -645,9 +714,8 @@ export function WorkflowStart({w, fill}: {w: Workflow; fill: (text: string) => v
           Sheet from file 2 on file 1 (001)
         </button>}
         {!w.inputs.length && !w.useBase && <div className="flex flex-wrap gap-2">
-          <button type="button" className={action}
-            onClick={() => fill('Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.')}>
-            Build a FeNiZnCr sweep · 2×2×2 FCC
+          <button type="button" className={action} title={sweepExample} onClick={() => fill(sweepExample)}>
+            FeNiZnCr · 2×2×2 FCC · 19,635 requested cases
           </button>
           <StackExample fill={fill}/>
         </div>}

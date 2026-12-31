@@ -15,7 +15,7 @@ from pymatgen.core import Structure
 from pymatgen.io.ase import AseAtomsAdaptor
 from pymatgen.io.vasp import Poscar
 
-from app import builder, match, registry, stack, strain, validate
+from app import alloy_sweep, builder, match, registry, stack, strain, validate
 from app.intent import (
     ELEMENTS,
     Intent,
@@ -42,7 +42,12 @@ class Candidate:
 def expand(plan: Plan, seed: int) -> Iterator[Candidate]:
     number = 0
     for i, s in enumerate(plan.series):
-        for mix in s.compositions or [{}]:
+        mixes = (
+            alloy_sweep.composition_rows(s.grid.elements, s.grid.units())
+            if s.grid
+            else s.compositions or [{}]
+        )
+        for mix in mixes:
             ratio = " ".join(f"{k} {100 * v:g}%" for k, v in sorted(mix.items()) if v)
             for rep in range(s.replicas):
                 # The same ordering under every adsorption alternative, including clean.
@@ -182,7 +187,7 @@ def _stack(spec: Layers, seed: int) -> builder.BuildOutput:
     )
 
 
-def _mix(s: Structure, spec: Series, item: Candidate) -> int:
+def eligible_sites(s: Structure, spec: Series) -> list[int]:
     pool = (
         list(s.indices_from_symbol(spec.host))
         if spec.site_ids is None
@@ -206,13 +211,25 @@ def _mix(s: Structure, spec: Series, item: Candidate) -> int:
         i < 0 or i >= len(s) or s[i].specie.symbol != spec.host for i in pool
     ):
         raise ValueError(f"Check eligible {spec.host} sites in the parent")
-    counts = {k: round(v * len(pool)) for k, v in item.fractions.items()}
-    if sum(counts.values()) != len(pool) or any(
-        abs(counts[k] - v * len(pool)) > 1e-6 for k, v in item.fractions.items()
+    return pool
+
+
+def exact_counts(fractions: dict[str, float], n: int, host: str) -> dict[str, int]:
+    counts = {k: round(v * n) for k, v in fractions.items()}
+    if sum(counts.values()) != n or any(
+        abs(counts[k] - v * n) > 1e-6 for k, v in fractions.items()
     ):
         raise ValueError(
-            f"Fractions cannot be represented exactly on {len(pool)} {spec.host} sites. Increase the parent cell."
+            f"Fractions cannot be represented exactly on {n} {host} sites. Increase the parent cell."
         )
+    return counts
+
+
+def _mix(s: Structure, spec: Series, item: Candidate) -> int:
+    pool = eligible_sites(s, spec)
+    if spec.grid and spec.grid.sites != len(pool):
+        raise ValueError("Eligible site count changed after grid planning")
+    counts = exact_counts(item.fractions, len(pool), spec.host)
     random.Random(item.seed).shuffle(pool)
     for symbol, n in sorted(counts.items()):
         for _ in range(n):
@@ -307,11 +324,15 @@ class Factory:
         self.uploads = uploads
         self.cache: dict[tuple, builder.BuildOutput] = {}
 
-    def source(self, spec: Series, item: Candidate) -> builder.BuildOutput:
+    @staticmethod
+    def cache_key(spec: Series, item: Candidate) -> tuple[int, int | None]:
         intents = (
             [spec.intent] if spec.intent else spec.layers.sheets if spec.layers else []
         )
-        key = (item.series, item.seed if any(map(_random, intents)) else None)
+        return item.series, item.seed if any(map(_random, intents)) else None
+
+    def source(self, spec: Series, item: Candidate) -> builder.BuildOutput:
+        key = self.cache_key(spec, item)
         if key not in self.cache:
             if spec.upload is not None:
                 out = builder.BuildOutput(
@@ -344,7 +365,8 @@ class Factory:
             self.cache[key] = out
         return self.cache[key]
 
-    def build(self, item: Candidate) -> dict:
+    def prepare(self, item: Candidate) -> Structure:
+        """Return the transformed parent that defines the substitution site pool."""
         spec = self.plan.series[item.series]
         parent = self.source(spec, item)
         s = parent.structure.copy()
@@ -364,6 +386,12 @@ class Factory:
             or any(f is None for f in s.site_properties["selective_dynamics"])
         ):
             raise ValueError("Operation lost constraints")
+        return s
+
+    def build(self, item: Candidate) -> dict:
+        spec = self.plan.series[item.series]
+        s = self.prepare(item)
+        parent = self.source(spec, item)
         expected = Counter(x.specie.symbol for x in s)
         extra = []
         if item.fractions:

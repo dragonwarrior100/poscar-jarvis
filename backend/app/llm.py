@@ -117,7 +117,7 @@ def model_failure(exc: LLMError) -> str:
     if str(exc).startswith("ASU_API_KEY"):
         return "ASU_API_KEY is missing. Check the deployment secret and restart the app."
     if str(exc).startswith("voyager timed out"):
-        return "The model timed out. Try a smaller request, use the FCC grid option or upload POSCARs."
+        return "Voyager timed out while interpreting the request. Check Planner in Connection checks, then retry. No batch size was rejected."
     if str(exc).startswith("voyager unreachable"):
         return "The server could not reach Voyager. Run Connection checks and retry."
     if str(exc).startswith(("voyager returned an empty", "voyager 200 response lacks")):

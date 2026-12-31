@@ -65,7 +65,7 @@ The supplied [manifest](k8s/deployment.yaml) expects one application replica and
 | --- | --- |
 | `ASU_API_KEY`, `VOYAGER_BASE_URL` | Server-side Voyager credentials and OpenAI-compatible base URL. |
 | `VOYAGER_MODEL` | Existing Builder model, currently `glm-5-3`. |
-| `WORKFLOW_PLANNER` | `kimi-k3-1-pro` proposes a typed plan for each revision. |
+| `WORKFLOW_PLANNER` | `kimi-k3-1-pro` selects materials tools for requests that need a model. |
 | `WORKFLOW_RESEARCH` | `deepseek-v4-1-flash` summarizes retrieved evidence. |
 | `WORKFLOW_EMBEDDING` | `qwen3-embedding-8b` reranks papers. Use `off` for lexical ranking. |
 | `MP_API_KEY`, S3 configuration | Existing Materials Project lookup and single-build storage. |
@@ -104,7 +104,29 @@ This optional manifest requests a 2 GiB ReadWriteOnce volume from the default St
 
 ## Working in English
 
-Start with a prompt, select the current Builder intent as a parent, or add POSCARs individually or as a folder. The current intent is rebuilt with its seed unless overridden. Upload the precise POSCAR if you need an exact historical file. The planner can see the prompt, prior plan, current intent and upload names. Geometry is constructed in Python. The planner receives neither submit scripts nor uploaded coordinates.
+Start with a prompt, select the current Builder structure, or add POSCARs individually or as a folder. Builder replays its recipe and seed unless overridden. Upload the precise POSCAR if you need an exact historical file. Refer to files in the displayed order, starting with **upload 1**.
+
+### Run a bulk alloy sweep
+
+Open a new Workflow without attachments or a selected Builder parent. Set **Gaudi MLIP** to **Skip** and turn off **Literature review** for a local test. Click **FeNiZnCr · 2×2×2 FCC · 19,635 requested cases** to fill the editable prompt.
+
+> build a 2x2x2 Ni FCC base structure then replace with FeNiZnCr for all compositions and do 3 arrangements per composition
+
+Press Enter for the full run. For a shorter first test, append **in 25% steps** before pressing Enter. This gives 35 compositions and 105 requests. After a run, try **full grid**, **25% steps** or **use 2 replicas** as a revision.
+
+Python builds a conventional 32-site Ni cell and counts the integer Fe, Ni, Zn and Cr populations that sum to 32. Zero counts are allowed. The full grid has 6,545 compositions × 3 orderings = 19,635 attempts. Each of the four pure endpoints has a single possible ordering, leaving at most 19,627 distinct inputs. The app skips exact repeats. Some remaining arrangements may be symmetry equivalent. All start on the same unrelaxed Ni lattice.
+
+This shortcut works without Voyager or Materials Project for simple bulk FCC sweeps with two to four elements and up to 128 sites. Python expands the grid as it builds. The case list shows 50 rows per page and searches across generated cases. The entire grid runs as one workflow. Allow enough memory, disk space and time for the results and ZIP.
+
+### How Workflow uses tools
+
+Open **Run → Tool activity** to follow the local planner, tool checks, retries and export. Expand earlier entries to see how the run started. For requests outside the local shortcuts, Voyager can choose several tools in one turn, inspect measured results, then change or finish the plan.
+
+1. **Choose a parent.** Use a Materials Project ID or search for a phase, select a prototype, construct a surface with ASE, match layers or reuse a previous series.
+2. **Measure and check.** Python uses ASE and pymatgen to apply operations in order, count eligible sites and check that fractions give whole atoms. For model-planned batches it tests each adsorption alternative on the first ordering. A failed tool turn rolls back to the last good draft. The planner can repair the request or ask for clarification.
+3. **Generate and review.** Python expands the validated recipe, checks each case and records individual failures. Use **Settings** to choose literature, Gaudi, VASP and script options. Planning cannot start an HPU job. The workflow can dispatch one after building if you enabled Studio. Slurm submission stays on the cluster.
+
+Voyager may see the prompt, previous plan summary, Builder recipe, file names, phase candidates, measured cell lengths, composition and site counts. The planner receives neither uploaded coordinates nor submission scripts.
 
 ### Build a matched interface
 
@@ -120,17 +142,13 @@ The example puts a 3×3 WS₂ monolayer on a 2×2 α-quartz (001) slab two orien
 
 ### Troubleshoot planning
 
-A failed model call with zero cases precedes structure construction. Check the message in **Run** and use **Edit request** to start a fresh draft. Reattach files and reselect Gaudi if needed. The configured planner can fall back once per attempt to the Builder model on timeouts, temporary service errors or empty responses. For HTTP 401 or 403 check Voyager access and the deployment secret.
+If the run stops at zero cases, check **Run → Tool activity** and **Run notes**. A timeout here can occur while interpreting the prompt or checking a parent. The planner has 90 seconds, up to five turns and up to two validation retries. A request already sent upstream may still finish. Temporary service errors, timeouts or empty responses can trigger one fallback to the Builder model per attempt. For HTTP 401 or 403, check Voyager access and the deployment Secret. **Edit request** opens a fresh draft. Reattach files and reselect Gaudi if needed.
 
-**Run a bulk alloy sweep**
-
-Choose **Build a FeNiZnCr sweep** or enter “Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.” For a first test turn research off and choose **Skip**. This simple bulk FCC request uses a local grid planner and the Ni prototype. It needs no live AI or Materials Project call. A conventional 32-site cell gives 6,545 integer compositions including pure endpoints, or 19,635 requests before deduplication. The full grid runs as one workflow. For a shorter check, **25% steps** requests 35 compositions with three arrangements (105 attempts). Only one arrangement is possible for each pure endpoint. Exact repeats are skipped. Structures can still be symmetry equivalent. These are unrelaxed starting configurations on the fixed parent lattice.
-
-Automatic counting supports simple bulk FCC prompts with two to four element symbols, up to 128 sites, and numeric replica counts. Other requests use the general planner. The planning stage shows elapsed time and stops waiting after 90 seconds. A request already sent to the model may still finish upstream.
+### Try a catalyst or defect study
 
 **Catalyst screen**
 
-> Build a 4×4×3 Ni(111) slab with 20 Å total vacuum. Fix the bottom layer. Replace 0, 25, 50, 75 and 100 percent of the top Ni plane with Cu. Generate three random orderings per composition. For each ordering include a clean reference and C-bound CO on top site zero at 1.9 Å.
+> Use ASE to build a 4×4×3 Ni(111) slab with 20 Å total vacuum. Fix the bottom layer. Replace 0, 25, 50, 75 and 100 percent of the top Ni plane with Cu. Generate three random orderings per composition. For each ordering include a clean reference and C-bound CO on top site zero at 1.9 Å.
 
 **Follow-up**
 
@@ -138,11 +156,11 @@ Automatic counting supports simple bulk FCC prompts with two to four element sym
 
 **Other requests**
 
-- Build a 3×3×1 supercell of anatase TiO2 from Materials Project with one oxygen vacancy. Make four vacancy realizations.
+- Find anatase TiO2 in Materials Project. Use pymatgen to build a 3×3×1 supercell and remove one oxygen. Make four vacancy realizations.
 - Stack monolayer MoS2 and WS2 with at most 3 percent in-plane strain, a 3.2 Å gap and 20 Å total vacuum.
-- In these uploaded structures, replace half the Mo with W and generate six orderings per parent.
+- In upload 1 and upload 2, replace half the Mo with W and generate six orderings per parent.
 
-Inspect the plan and case assumptions in the export. A difficult request may require clarification, an explicit polymorph or a prebuilt parent. Generated slabs retain the host lattice across compositions. Surface plane selection groups host sites within 0.4 Å along +z. Explicit indices are zero-based before POSCAR species grouping. Adsorbates are separate alternatives with a specified anchor and initial height. Molecular orientation and metastability require physical review. The same ordering seed is used for each clean/adsorbed pair. Repeated random draws are not symmetry enumeration or an SQS. Identical generated inputs within a family are skipped. Uploaded duplicates are retained for archive reconciliation.
+Inspect the plan and case assumptions in the export. A difficult request may require clarification, an explicit polymorph or a prebuilt parent. Generated slabs retain the host lattice across compositions. Surface plane selection groups host sites within 0.4 Å along +z. Explicit indices are zero-based before POSCAR species grouping. Adsorbates are separate alternatives with a specified anchor and initial height. Molecular orientation and metastability require physical review. The same ordering seed is used for each clean/adsorbed pair. Random draws may produce symmetry-equivalent structures and carry no SQS guarantee. Identical generated inputs within a family are skipped. Uploaded duplicates are retained for archive reconciliation.
 
 The limits of 2,000 sites per case and 32 MiB of uploaded POSCAR text per run still apply. Fractions must correspond to integer counts. A 25% substitution on ten sites is rejected. Increase the cell or change the fraction. Amorphous generation, charge-state workflows, NEB, MD and catalytic activity prediction are outside this planner. For complex geometries, use your own ordered parent POSCARs.
 

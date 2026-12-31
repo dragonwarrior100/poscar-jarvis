@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -15,6 +16,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, HTTPException, UploadFile
@@ -24,7 +26,15 @@ from pydantic import ConfigDict, Field, StringConstraints, model_validator
 from pymatgen.io.cif import CifWriter
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
-from app import alloy_sweep, gaudi, literature, llm, vasp_prep, workflow_ai
+from app import (
+    alloy_sweep,
+    gaudi,
+    literature,
+    llm,
+    material_tools,
+    vasp_prep,
+    workflow_ai,
+)
 from app import campaign_structures as structures
 from app.intent import Intent, IntentV2
 from app.workflow_ai import Plan, Strict
@@ -107,8 +117,12 @@ def _queries(cases: dict[str, dict], plan: Plan) -> list[str]:
         by_system.setdefault(elements, case["formula"])
     queries = []
     for spec in plan.series:
-        if spec.compositions:
-            alloy = sorted({el for mix in spec.compositions for el in mix})
+        if spec.compositions or spec.grid:
+            alloy = sorted(
+                spec.grid.elements
+                if spec.grid
+                else {el for mix in spec.compositions for el in mix}
+            )
             queries.append(" ".join(alloy) + " alloy catalyst DFT")
     systems = sorted(by_system, key=len, reverse=True)
     queries.extend(by_system[key] + " density functional theory" for key in systems)
@@ -223,6 +237,20 @@ def _bundle(folder: Path, state: dict, details: dict, files: dict) -> None:
     tmp.replace(folder / "bundle.zip")
 
 
+class PlanningEvent(threading.Event):
+    """Carry per-run context to the planner and signal abandonment on timeout."""
+
+    def __init__(self, session: material_tools.Session) -> None:
+        super().__init__()
+        self.material_session = session
+
+
+def _interrupt_activity(state: dict, detail: str) -> None:
+    for event in state.get("tool_activity", []):
+        if event["status"] == "running":
+            event.update(status="error", detail=detail)
+
+
 class Campaign:
     def __init__(self, folder: Path, request: Request, state: dict):
         self.folder = folder
@@ -232,6 +260,24 @@ class Campaign:
         self.details: dict[str, dict] = {}
         self.cases: dict[str, dict] = {}
         self.partial = False
+        self.source_cache: dict = {}
+        self.next_progress = 0.0
+
+    def activity(self, tool: str, detail: str, status: str = "ok") -> None:
+        """Only the campaign worker mutates the public log, never a late model reply."""
+        events = self.state.setdefault("tool_activity", [])
+        for event in reversed(events):
+            if event["tool"] == tool and event["status"] == "running":
+                event.update(detail=detail, status=status)
+                return
+        events.append({"tool": tool, "detail": detail, "status": status})
+
+    def progress(self, done: int) -> None:
+        # A checkpoint contains all rows. Pace writes by wall time as grids grow.
+        now = time.monotonic()
+        if done == 1 or done == self.state["total"] or now >= self.next_progress:
+            self.checkpoint(done=done)
+            self.next_progress = now + 1.0
 
     def checkpoint(self, **updates: object) -> None:
         self.state.update(updates)
@@ -304,13 +350,33 @@ class Campaign:
     ) -> Plan:
         req = self.req
         if not req.base and not req.inputs:
-            result = alloy_sweep.resolve(req.text, parent)
+            result = alloy_sweep.resolve(req.text, parent, compact=True)
             if result:
                 plan, context = result
                 self.state.update(context)
+                if not plan.question:
+                    series = plan.series[0]
+                    self.activity(
+                        "Enumerate compositions",
+                        f"Local grid · {series.count() // series.replicas:,} compositions × {series.replicas:,} orderings",
+                    )
                 return plan
         start = time.monotonic()
-        abandoned = threading.Event()
+        events: SimpleQueue[tuple[str, str, str]] = SimpleQueue()
+
+        def drain() -> None:
+            while True:
+                try:
+                    self.activity(*events.get_nowait())
+                except Empty:
+                    return
+
+        session = material_tools.Session(
+            [u.poscar for u in req.inputs],
+            self.state["seed"],
+            lambda tool, detail, status: events.put((tool, detail, status)),
+        )
+        abandoned = PlanningEvent(session)
         future = PLANNING.submit(
             workflow_ai.plan,
             req.text,
@@ -330,42 +396,60 @@ class Campaign:
                         "The planner did not return a plan in time. No Gaudi job was started. "
                         "Try a smaller explicit composition grid or upload POSCARs."
                     )
-                self.checkpoint(
-                    stage=f"Planning the sweep · {int(elapsed)} s · waiting for a plan"
-                )
+                drain()
+                self.checkpoint(stage=f"Planning the sweep · {int(elapsed)} s")
                 try:
-                    future.result(timeout=min(2, PLAN_TIMEOUT - elapsed))
+                    future.result(timeout=min(0.5, PLAN_TIMEOUT - elapsed))
                 except TimeoutError:
                     continue
-            return future.result()
+            plan = future.result()
+            self.source_cache = session.cache
+            return plan
         finally:
+            drain()
             abandoned.set()
             future.cancel()
 
     def build(self, plan: Plan) -> None:
         req = self.req
-        candidates = list(structures.expand(plan, self.state["seed"]))
+        total = sum(spec.count() for spec in plan.series)
+        candidates = structures.expand(plan, self.state["seed"])
         factory = structures.Factory(plan, [u.poscar for u in req.inputs])
-        rows = [{"id": c.id, "label": c.label, "status": "queued"} for c in candidates]
+        factory.cache.update(self.source_cache)
+        rows: list[dict] = []
         stage = "Building structures"
         if any(isinstance(s.intent, IntentV2) or s.layers for s in plan.series):
             stage = "Matching in-plane cells and checking strain"
-        self.checkpoint(stage=stage, total=len(rows), cases=rows)
+        self.activity(
+            "Build structures", f"Generating and validating {total:,} cases", "running"
+        )
+        self.checkpoint(stage=stage, total=total, cases=rows)
         seen = {}
-        for i, (row, item) in enumerate(zip(rows, candidates), 1):
+        for i, item in enumerate(candidates, 1):
             self.stop()
+            row = {"id": item.id, "label": item.label, "status": "queued"}
+            rows.append(row)
+            spec = plan.series[item.series]
             try:
                 # For small minority populations two seeds can pick exactly the
                 # same sites. Try alternative seeds within this composition only.
-                retry_mix = self.state.get("alloy_request") and len(item.fractions) > 1
+                retry_mix = (
+                    spec.replicas > 1
+                    and sum(v > 0 for v in item.fractions.values()) > 1
+                    # Paired clean/adsorbate cases must use the same alloy sites.
+                    and len(spec.adsorbates) <= 1
+                )
                 for attempt in range(8 if retry_mix else 1):
                     self.stop()
                     seed = (item.seed + attempt * 256) % 2**32
                     case = factory.build(replace(item, seed=seed))
-                    signature = (case["family"], case["poscar"].partition("\n")[2])
+                    # Ignore the seed/comment without retaining a second POSCAR
+                    # for every candidate in the duplicate index.
+                    body = case["poscar"].partition("\n")[2]
+                    signature = (case["family"], hashlib.sha256(body.encode()).digest())
                     if signature not in seen:
                         break
-                if signature in seen and plan.series[item.series].upload is None:
+                if signature in seen and (spec.upload is None or spec.host):
                     row.update(
                         status="duplicate", selection="same input as " + seen[signature]
                     )
@@ -388,8 +472,12 @@ class Campaign:
             except Exception as exc:  # noqa: BLE001 - keep per-candidate build errors isolated
                 self.partial = True
                 row.update(status="error", error=_message(exc))
-            if i == 1 or i % 10 == 0 or i == len(rows):
-                self.checkpoint(done=i)
+            self.progress(i)
+        self.activity(
+            "Build structures",
+            f"{len(self.cases):,} validated · {sum(r['status'] == 'duplicate' for r in rows):,} duplicates · {sum(r['status'] == 'error' for r in rows):,} errors",
+            "error" if self.partial else "ok",
+        )
         if not self.cases:
             raise ValueError(
                 "No structures passed validation. Inspect each case and revise the request."
@@ -399,6 +487,7 @@ class Campaign:
         req = self.req
 
         def notify(stage: str, job: str | None) -> None:
+            self.activity("Gaudi Studio", stage, "running")
             self.checkpoint(stage=stage, gaudi_id=job)
 
         if req.cell == "bulk":
@@ -455,6 +544,7 @@ class Campaign:
         imported = (self.folder / "import.zip").exists()
         if imported or req.restage or (prior and req.text.lower() == "repeat plan"):
             plan = prior
+            self.activity("Local planner", "Reused the saved plan")
             for key in ("alloy_request", "choices"):
                 if key in parent:
                     self.state[key] = parent[key]
@@ -463,7 +553,13 @@ class Campaign:
                 self.state["conversation"] = f"{prior_text}\n{req.text}"[-10000:]
             plan = self.make_plan(parent, prior, prior_text)
         self.stop()
+        if not self.state.get("tool_activity"):
+            self.activity(
+                "Local planner",
+                "Clarification needed" if plan.question else "Plan accepted",
+            )
         if plan.question:
+            _interrupt_activity(self.state, "Clarification needed")
             self.state["conversation"] = "\n".join(
                 filter(None, [prior_text, req.text, plan.question])
             )[-10000:]
@@ -526,7 +622,9 @@ class Campaign:
                 {k: parent.get(k) for k in ("papers", "review", "queries")}
             )
             self.note("Reused the literature review for these same inputs.")
+            self.activity("Literature review", "Reused the saved sources and review")
         elif req.research:
+            self.activity("Literature review", "Checking published methods", "running")
             self.checkpoint(stage="Retrieving papers")
             study = RESEARCH.submit(
                 literature.research,
@@ -538,24 +636,41 @@ class Campaign:
         results = {}
         advanced = req.mode != "off" or imported
         if req.restage:
+            self.activity("Gaudi Studio", "Reused the saved geometries and selections")
             results = cached
             self.state.update(studio=parent["studio"], gaudi_id=parent.get("gaudi_id"))
             self.note(
                 "Reused validated Studio geometries and selection. No new HPU job was launched."
             )
         elif advanced:
+            action = (
+                "Checking imported results"
+                if imported
+                else f"Preparing {len(self.cases):,} inputs"
+            )
+            self.activity("Gaudi Studio", action, "running")
+            self.checkpoint(stage=action)
             try:
                 results = self.collect()
+                self.activity("Gaudi Studio", f"Read {len(results):,} results")
             except Cancelled:
                 raise
             except Exception as exc:  # noqa: BLE001 - preserve validated originals on a Studio failure
                 self.partial = True
+                self.activity(
+                    "Gaudi Studio",
+                    "Could not validate Studio results. Check run notes.",
+                    "error",
+                )
                 self.note(_message(exc))
                 self.note(
                     "No VASP starts staged. The original Studio inputs are available in the ZIP."
                 )
         else:
             self.note("Prepared original geometries without MLIP relaxation.")
+        self.activity(
+            "Prepare VASP", "Checking inputs and matching Slurm profiles", "running"
+        )
         self.checkpoint(stage="Preparing VASP inputs", done=0)
         for i, row in enumerate(self.state["cases"], 1):
             self.stop()
@@ -565,8 +680,15 @@ class Campaign:
                     row.update(status="review", selection="awaiting Studio")
                 else:
                     self.update(row, self.cases[cid], results.get(cid))
-            if i % 10 == 0:
-                self.checkpoint(done=i)
+            self.progress(i)
+        ready = [d for d in self.details.values() if d.get("stage")]
+        self.activity(
+            "Prepare VASP",
+            f"{len(ready):,} starts prepared"
+            if ready
+            else "No starts staged. See run notes and cases.",
+            "ok" if ready else "error",
+        )
         if study is not None:
             self.checkpoint(stage="Reviewing published methods")
             try:
@@ -577,14 +699,22 @@ class Campaign:
                 for note in evidence.pop("notes"):
                     self.note(note)
                 self.state.update(evidence)
+                n_papers = len(self.state["papers"])
+                self.activity(
+                    "Literature review",
+                    "Offline demonstration"
+                    if self.state["mock"]
+                    else f"{n_papers} sources retrieved",
+                    "ok" if n_papers or self.state["mock"] else "error",
+                )
             except Cancelled:
                 raise
             except Exception:  # noqa: BLE001 - literature is an independent optional service
+                self.activity("Literature review", "Service unavailable", "error")
                 self.note("Literature service unavailable. Settings are provisional.")
             if not self.state["papers"] and not self.state["mock"]:
                 self.partial = True
         self.stop()
-        ready = [d for d in self.details.values() if d.get("stage")]
         if any(not d["vasp"]["script"] for d in ready):
             self.note(
                 "Some cases have no matching Slurm profile. Add a trusted script and matching bounds."
@@ -597,12 +727,19 @@ class Campaign:
             self.note(
                 "MLIP energies are comparable only within each group. Confirm rankings in DFT."
             )
+        self.activity("Export ZIP", "Packaging structures and settings", "running")
         self.checkpoint(
             stage="Packaging results", done=self.state["total"], staged=len(ready)
         )
+        # Store the completed log in the ZIP. Publish it to the UI only after
+        # the archive is committed, keeping the running entry on failure.
         terminal = {
             "status": "partial" if self.partial else "complete",
             "stage": f"{len(ready)} VASP starts prepared",
+            "tool_activity": [
+                *self.state["tool_activity"][:-1],
+                {"tool": "Export ZIP", "status": "ok", "detail": "Archive ready"},
+            ],
         }
         _bundle(self.folder, {**self.state, **terminal}, self.details, files)
         self.stop()
@@ -612,11 +749,13 @@ class Campaign:
         try:
             self.process()
         except Cancelled:
+            _interrupt_activity(self.state, "Local processing cancelled")
             self.note(
                 "Stopped local processing. Check Studio for any already dispatched HPU job."
             )
             self.checkpoint(status="cancelled", stage="Cancelled")
         except Exception as exc:  # noqa: BLE001 - background jobs must always report terminal status
+            _interrupt_activity(self.state, "Stopped. Check the run notes.")
             log.warning("Workflow stopped (%s)", type(exc).__name__)
             self.note(_message(exc))
             self.checkpoint(status="failed", stage="Workflow stopped")
@@ -732,6 +871,7 @@ def status(uid: ID) -> dict:
             with FileLock(path.with_name("worker.lock"), timeout=0):
                 state = _load(path)
                 if state["status"] in ACTIVE:
+                    _interrupt_activity(state, "Worker interrupted")
                     state.update(
                         status="failed", stage="Worker interrupted", updated=time.time()
                     )

@@ -8,26 +8,52 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import islice
 
-from app.intent import ELEMENTS, Intent, Source, SupercellOp
-from app.workflow_ai import Plan, Series
+from pymatgen.core import Element
 
-# Match only a simple bulk request. Modifiers such as a surface, custom lattice,
-# minimum concentration, or a site constraint belong to the general planner.
-_REQUEST = re.compile(
-    r"(?:(?:build|make|create|generate) (?:a )?)?"
-    r"(\d{1,2})\s*[x×]\s*(\d{1,2})\s*[x×]\s*(\d{1,2}) "
-    r"(?:bulk )?(?:alloy based on )?([a-z]+) fcc(?: alloy)? "
-    r"(?:with |of )?(?:(?:all|every)(?: possible)? (?:combinations?|combos?|compositions?) (?:of |for ))?"
-    r"([a-zA-Z, /-]+?)"
-    r"(?: as the elements)?(?: do a batch of)?"
-    r"(?: (?:all |every )?(?:possible )?(?:combos?|combinations?|compositions?))?"
-    r"(?: meaning all compositions)?"
-    r"(?:[ ,]*(?:and )?(?:then )?(?:with )?(\d{1,3}) (?:random )?"
-    r"(?:arrangements?|orderings?|replicas?)(?: (?:per composition|each))?)?[.!]?",
+from app.intent import ELEMENTS, Intent, Source, SupercellOp
+from app.workflow_ai import CompositionGrid, Plan, Series
+
+# Parse independent controls in any order. Require complete consumption of the
+# request so e.g. a site restriction or a lattice parameter goes to the agent.
+_NAMES = {e.long_name.lower(): e.symbol for e in Element}
+_SHAPE = re.compile(
+    r"(?<![\w.+-])(\d{1,2})\s*[x×]\s*(\d{1,2})\s*[x×]\s*(\d{1,2})\b", re.IGNORECASE
+)
+_FCC = re.compile(r"\b(?:fcc|face[ -]cent(?:ered|red) cubic)\b", re.IGNORECASE)
+_ALL = re.compile(
+    r"\b(?:all|every) (?:possible )?(?:combinations?|combos?|compositions?)\b",
+    re.IGNORECASE,
+)
+_NUMBERS = {
+    word: str(n)
+    for n, word in enumerate(
+        ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"),
+        1,
+    )
+}
+_REPLICAS = re.compile(
+    r"(?<![\w.+-])(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten) (?:random )?(?:arrangements?|orderings?|replicas?|configurations?)"
+    r"(?: (?:each|(?:per|for each) (?:composition|combo|combination|alloy)))?\b",
+    re.IGNORECASE,
+)
+_STEP = re.compile(
+    r"(?<![\w.+-])(?:(?:in|at) )?(\d{1,3}(?:\.\d+)?)\s*% *(?:steps?|grid|increments?)\b",
     re.IGNORECASE,
 )
 _CHOICE = re.compile(
-    r"(?:use )?(?:(\d{1,3}(?:\.\d+)?)%\s*(?:steps?|grid|increments?)?|(?:full|exact)(?: grid)?)(?: batch (\d{1,9}))?[.!]?",
+    r"(?:use )?(?:(\d{1,3}(?:\.\d+)?)\s*%\s*(?:steps?|grid|increments?)?|(?:full|exact)(?: grid)?)(?: batch (\d{1,9}))?[.!]?",
+    re.IGNORECASE,
+)
+# Only neutral wording. Do not consume unknown operations or unbound numbers.
+_FILLER = re.compile(
+    r"\b(?:can you|please|build|make|create|generate|give me|use|do|run|a|an|the|"
+    r"conventional|bulk|alloy|base|host|parent|structure|supercell|cell|lattice|"
+    r"as the elements|based on|batch|sweep|combinations?|compositions?|combos?|"
+    r"then|meaning|with|of|for|using|on)\b",
+    re.IGNORECASE,
+)
+_REPLACE = re.compile(
+    r"\b(?:replace|substitute) (?:(?:the )?([a-z]+) (?:atoms? |sites? )?)?(?:with|by)\b",
     re.IGNORECASE,
 )
 
@@ -39,6 +65,24 @@ def _counts(total: int, size: int) -> Iterator[tuple[int, ...]]:
         for n in range(total + 1):
             for tail in _counts(total - n, size - 1):
                 yield (n, *tail)
+
+
+def composition_rows(
+    elements: tuple[str, ...], units: int
+) -> Iterator[dict[str, float]]:
+    """Enumerate an ordered simplex in integer units, including pure endpoints."""
+    if (
+        type(units) is not int
+        or units < 1
+        or len(elements) < 2
+        or len(set(elements)) != len(elements)
+        or not set(elements) <= ELEMENTS
+    ):
+        raise ValueError("Use distinct element symbols and a positive grid denominator")
+    return (
+        {element: n / units for element, n in zip(elements, row, strict=True) if n}
+        for row in _counts(units, len(elements))
+    )
 
 
 @dataclass(frozen=True)
@@ -56,73 +100,150 @@ class Grid:
         return math.comb(units + len(self.elements) - 1, len(self.elements) - 1)
 
 
+def _replicas(match: re.Match[str]) -> int:
+    return int(_NUMBERS.get(match[1].lower(), match[1]))
+
+
+def _host_symbol(word: str) -> str | None:
+    symbol = _NAMES.get(word.lower(), word.capitalize())
+    return symbol if symbol in ELEMENTS and not _FILLER.fullmatch(word) else None
+
+
+def _parent(text: str) -> tuple[str, str] | None:
+    """Find exactly one elemental host adjacent to FCC, on either side."""
+    tokens = _FCC.split(text)
+    if len(tokens) != 2:
+        return None
+    left, right = tokens
+    before = re.search(r"\b([a-z]+) *$", left, re.IGNORECASE)
+    after = re.match(r" *([a-z]+)\b", right, re.IGNORECASE)
+    if before and (symbol := _host_symbol(before[1])):
+        return symbol, left[: before.start()] + " " + right
+    if after and (symbol := _host_symbol(after[1])):
+        return symbol, left + " " + right[after.end() :]
+    return None
+
+
 def _parse(text: str) -> Grid | None:
-    compact = " ".join(text.split())
-    if not re.search(
-        r"\b(?:all|every)\s+(?:possible )?(?:combinations?|combos?|compositions?)\b",
-        compact,
-        re.IGNORECASE,
+    shape = _SHAPE.search(text)
+    if not shape or not _ALL.search(text):
+        return None
+    rest = _SHAPE.sub(" ", text, count=1)
+    parent = _parent(rest)
+    if not parent:
+        return None
+    host, rest = parent
+    for change in _REPLACE.finditer(rest):
+        if change[1] and _host_symbol(change[1]) != host:
+            return None
+    replica = _REPLICAS.search(rest)
+    rest = _REPLICAS.sub(" ", rest, count=1)
+    rest = _ALL.sub(" ", _REPLACE.sub(" ", rest))
+    # A second list, such as "FeNi on Cu", is not one ternary alloy.
+    rest = re.sub(r"\band\b", " ", rest, flags=re.IGNORECASE)
+    lists = [part for part in _FILLER.split(rest) if part.strip(" ,;/&+-")]
+    if len(lists) != 1:
+        return None
+    elements = []
+    for token in re.split(r"[\s,;/&+-]+", lists[0].strip(" ,;/&+-")):
+        if token.lower() in _NAMES:
+            elements.append(_NAMES[token.lower()])
+        elif re.fullmatch(r"(?:[A-Z][a-z]?)+", token):
+            elements.extend(re.findall("[A-Z][a-z]?", token))
+        else:
+            return None
+    if (
+        not 2 <= len(elements) <= 4
+        or len(set(elements)) != len(elements)
+        or host not in elements
+        or not set(elements) <= ELEMENTS
     ):
         return None
-    m = _REQUEST.fullmatch(compact)
-    if not m:
-        return None
-    host = {"nickel": "Ni", "copper": "Cu", "platinum": "Pt", "gold": "Au"}.get(
-        m[4].lower(), m[4].capitalize()
+    grid = Grid(
+        (int(shape[1]), int(shape[2]), int(shape[3])),
+        host,
+        tuple(elements),
+        _replicas(replica) if replica else 1,
     )
-    symbols = re.sub(r"[, /-]", "", m[5])
-    elements = tuple(re.findall("[A-Z][a-z]?", symbols))
-    if not (
-        2 <= len(elements) <= 4
-        and len(set(elements)) == len(elements)
-        and "".join(elements) == symbols
-        and host in elements
-        and set(elements) <= set(ELEMENTS)
-    ):
-        return None
-    grid = Grid((int(m[1]), int(m[2]), int(m[3])), host, elements, int(m[6] or 1))
     return grid if 0 < grid.sites <= 128 and grid.replicas >= 1 else None
 
 
-def resolve(text: str, parent: dict) -> tuple[Plan, dict] | None:
+def resolve(
+    text: str, parent: dict, *, compact: bool = False
+) -> tuple[Plan, dict] | None:
     """Return a plan and UI context only for unambiguous sweep requests/replies."""
-    source = parent.get("alloy_request", "")
-    choice = _CHOICE.fullmatch(text.strip()) if source else None
-    if not choice:
-        source = text
-    grid = _parse(source)
-    if grid is None:
+    normalized = " ".join(text.split()).rstrip(".!")
+    previous = parent.get("alloy_request", "")
+    choice = _CHOICE.fullmatch(normalized) if previous else None
+    edit = (
+        _REPLICAS.fullmatch(
+            re.sub(
+                r"^(?:make it |make that |use |do )",
+                "",
+                normalized,
+                flags=re.IGNORECASE,
+            )
+        )
+        if previous
+        else None
+    )
+    source = " ".join(previous.split()).rstrip(".!") if choice or edit else normalized
+    increment = _STEP.search(source)
+    grid = _parse(_STEP.sub(" ", source, count=1))
+    if not grid:
         return None
-    sites, reps = grid.sites, grid.replicas
-    context = {"alloy_request": source, "choices": []}
+    sites = grid.sites
+    reps = _replicas(edit) if edit else grid.replicas
+    context = {"alloy_request": previous if choice or edit else text, "choices": []}
+    if not reps:
+        return Plan(
+            question="How many arrangements per composition? Use at least one."
+        ), context
     units = sites
-    page = 1
-    if choice:
-        if choice[1]:
-            step = float(choice[1]) / 100
-            if (
-                not 0 < step <= 1
-                or not math.isclose(step * sites, round(step * sites))
-                or not math.isclose(1 / step, round(1 / step))
-            ):
-                return Plan(
-                    question=f"The step must divide 100% and yield whole atoms on {sites} sites. Try 25% steps or full batch 1."
-                ), context
-            units = round(1 / step)
-        page = int(choice[2] or 1)
+    pct = choice[1] if choice else increment[1] if increment else None
+    if pct:
+        step = float(pct) / 100
+        if (
+            not 0 < step <= 1
+            or not math.isclose(step * sites, round(step * sites))
+            or not math.isclose(1 / step, round(1 / step))
+        ):
+            return Plan(
+                question=f"The step must divide 100% and yield whole atoms on {sites} sites. Try 25% steps or full batch 1."
+            ), context
+        units = round(1 / step)
+    page = int(choice[2]) if choice and choice[2] else 1
     # Honor explicitly requested legacy batch numbers for saved campaigns.
     total = grid.count(units)
     label = "Full" if units == sites else f"{100 / units:g}% steps"
     page_size = max(1, 256 // reps) if choice and choice[2] else total
     pages = math.ceil(total / page_size)
     if not 1 <= page <= pages:
-        return Plan(question=f"Choose a batch from 1 to {pages}, or request the full grid."), context
+        return Plan(
+            question=f"Choose a batch from 1 to {pages}, or request the full grid."
+        ), context
     offset = (page - 1) * page_size
-    rows = islice(_counts(units, len(grid.elements)), offset, offset + page_size)
-    mixes = [
-        {element: n / units for element, n in zip(grid.elements, row) if n}
-        for row in rows
-    ]
+    if choice or edit:
+        # The existing history/replay path carries this string across revisions.
+        size = "x".join(map(str, grid.shape))
+        context["alloy_request"] = (
+            f"{size} {grid.host} FCC with all compositions of {''.join(grid.elements)}, "
+            f"{reps} arrangements each" + (f" {pct}% steps" if pct else "")
+        )
+    # The workflow only needs a denominator and the element order. Materialize
+    # explicit fractions for a saved page or a caller using the original API.
+    recipe = None
+    mixes = []
+    if compact and pages == 1:
+        recipe = CompositionGrid(
+            elements=grid.elements,
+            sites=sites,
+            step_percent=float(pct) if pct else None,
+        )
+    else:
+        mixes = list(
+            islice(composition_rows(grid.elements, units), offset, offset + page_size)
+        )
     if page < pages:
         context["choices"] = [f"{label} batch {page + 1}"]
     intent = Intent(
@@ -136,6 +257,7 @@ def resolve(text: str, parent: dict) -> tuple[Plan, dict] | None:
         label=f"{grid.host} FCC · {label} {page}/{pages}",
         host=grid.host,
         intent=intent,
+        grid=recipe,
         compositions=mixes,
         replicas=reps,
     )
@@ -143,7 +265,7 @@ def resolve(text: str, parent: dict) -> tuple[Plan, dict] | None:
         series=[series],
         assumptions=[
             (
-                f"{label} · batch {page}/{pages} · compositions {offset + 1}–{offset + len(mixes)} "
+                f"{label} · batch {page}/{pages} · compositions {offset + 1}–{min(total, offset + page_size)} "
                 f"of {grid.count(units):,} in lexicographic {'/'.join(grid.elements)} count order."
             ),
             (

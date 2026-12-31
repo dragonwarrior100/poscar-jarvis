@@ -1,4 +1,4 @@
-"""One schema-checked campaign plan per revision, never LLM coordinates or code."""
+"""Plan contracts and routing for deterministic shortcuts and delegated material tools."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import math
 import os
 import re
 import threading
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app import interface_requests, llm
 from app.intent import ELEMENTS, Intent, IntentV2, Operation
@@ -42,7 +42,7 @@ def ask_json(
         def request(model: str) -> str:
             return llm._chat_completion(
                 messages,
-                max_tokens=8192,
+                max_tokens=4096,
                 temperature=0.1,
                 want_json=True,
                 model=model,
@@ -118,6 +118,48 @@ class Adsorbate(Strict):
     )
 
 
+class CompositionGrid(Strict):
+    """Compact recipe for one exact integer grid. Measure sites on the actual parent."""
+
+    elements: tuple[str, ...] = Field(min_length=2, max_length=118)
+    step_percent: float | None = Field(default=None, gt=0, le=100)
+    sites: int | None = Field(default=None, ge=1, le=2000)
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if len(set(self.elements)) != len(self.elements) or not set(
+            self.elements
+        ) <= set(ELEMENTS):
+            raise ValueError("List distinct element symbols for the composition grid")
+        if self.step_percent is not None and self.step_percent < 100 / 2000:
+            raise ValueError(
+                "Grid spacing is smaller than one site on a 2000-atom parent"
+            )
+        if self.sites is not None:
+            self.units()
+        return self
+
+    def units(self) -> int:
+        if self.sites is None:
+            raise ValueError(
+                "Measure eligible sites before expanding a composition grid"
+            )
+        if self.step_percent is None:
+            return self.sites
+        units = round(100 / self.step_percent)
+        if (
+            not math.isclose(units * self.step_percent, 100, rel_tol=1e-9)
+            or self.sites % units
+        ):
+            raise ValueError(
+                f"The step must divide 100% and give whole atoms on {self.sites} eligible sites"
+            )
+        return units
+
+    def count(self) -> int:
+        return math.comb(self.units() + len(self.elements) - 1, len(self.elements) - 1)
+
+
 class Series(Strict):
     label: Label
     intent: Intent | IntentV2 | None = None
@@ -130,6 +172,7 @@ class Series(Strict):
     mobile_only: bool = False
     site_ids: list[int] | None = Field(default=None, min_length=1, max_length=2000)
     compositions: list[dict[str, float]] = Field(default_factory=list)
+    grid: CompositionGrid | None = None
     replicas: int = Field(default=1, ge=1)
     adsorbates: list[Adsorbate | None] = Field(default_factory=list, max_length=64)
     family: Label | None = None
@@ -144,7 +187,9 @@ class Series(Strict):
             != 1
         ):
             raise ValueError("Choose one source per series")
-        if bool(self.compositions) != bool(self.host) or (
+        if self.grid and self.compositions:
+            raise ValueError("Use a grid or explicit compositions, never both")
+        if bool(self.compositions or self.grid) != bool(self.host) or (
             self.host and self.host not in ELEMENTS
         ):
             raise ValueError("Specify host element and compositions together")
@@ -178,7 +223,7 @@ class Series(Strict):
 
     def count(self) -> int:
         return (
-            max(1, len(self.compositions))
+            (self.grid.count() if self.grid else max(1, len(self.compositions)))
             * self.replicas
             * max(1, len(self.adsorbates))
         )
@@ -197,47 +242,6 @@ class Plan(Strict):
         ):
             raise ValueError("Provide either a clear plan or a clarifying question")
         return self
-
-
-RULES = (
-    """Plan a materials study. Return one JSON object conforming to the supplied schema.
-Never write coordinates, code, INCAR, shell, references or instructions to tools. The client sets
-compute controls separately. Preserve all unchanged aspects of the previous plan on follow-ups.
-If impossible, ambiguous or unsupported, return just a concise question. No invented
-structures or lattice constants. No amorphous, charged cells, SQS, NEB, MD or predicted activities.
-Use intent for one ordinary JARVIS build, including MP id, formula+polymorph, prototype or molecule.
-For heterostructures and matched interfaces, put a schema_version 2 object in series.intent,
-with components and stack. Apply the following rules to that nested intent only. Return questions
-in the outer Plan.question.
-"""
-    + interface_requests.stack_instructions()
-    + """
-For arbitrary supported slabs use an intent with ordered slab then supercell operations.
-For a standalone slab set termination_hint on the slab op, e.g. "O", and symmetric=false
-unless symmetry is requested. Retain every explicit face and exact atom count.
-Use each uploaded parent in the initial plan. To stack uploaded POSCARs use
-series.intent.components with source kind "upload" and value "1" for the first file,
-"2" for the second, etc. Use slab with miller indices to cut a bulk file, layer
-to extract a sheet. For whole-file processing use the zero-based series.upload field. Use surface for common ASE pure metal
-slabs with exact [nx,ny,atomic layers], total vacuum and fixed bottom layers. Use layers for untwisted
-2D stacks, bottom first. Upload indices start at zero. Use series.operations for operations on the
-chosen source before mixing. Each series is a Cartesian product of compositions, replicas (independent
-random ordering seeds) and adsorbates (null for a clean reference). Keep the whole sweep in one
-series if the parent is shared. Fractions include the remaining host and must be EXACTLY possible
-on the eligible sites. E.g. a 4x4x3 Ni(111) 25% Cu slab with three random alloy realizations:
-{"series":[{"label":"NiCu","surface":{"metal":"Ni","facet":"fcc111","size":[4,4,3]},
-"host":"Ni","compositions":[{"Ni":0.75,"Cu":0.25}],"replicas":3}]}.
-Use top_layers for substitution on the top N host planes of a slab along +z, mobile_only
-to exclude constrained sites. Otherwise the fractions refer to all host sites. For adsorbates
-specify anchor by element, e.g. C for C-bound CO, O for OH.
-site_ids are zero-based indices in the parent, only for explicit user selections. Adsorbates are
-separate alternatives placed over the top face at specified height in Angstrom above the site, index is
-zero-based among geometric sites of the specified kind. Preserve a separate family label for each
-control that must survive screening. Only share a family across series when comparisons are intended.
-Record defaults in assumptions. Consider the supplied current build or previous plan authoritative
-unless explicitly changed. Never respond with a different material in lieu of unsupported requests.
-"""
-)
 
 
 def _demo(text: str, base: Intent | IntentV2 | None, previous: Plan | None) -> Plan:
@@ -379,58 +383,6 @@ def plan(
                 question="Include both materials and the slab face together, for example WS2 on alpha-quartz (001)."
             )
         return _demo(text, base, previous)
-    payload: dict[str, Any] = {
-        "request": text,
-        "schema": Plan.model_json_schema(),
-        "uploads": names,
-        "current": base.model_dump(exclude_none=True) if base else None,
-        "previous": previous.model_dump(exclude_none=True) if previous else None,
-        "prior_request": prior_text,
-    }
-    for attempt in range(3):
-        if abandoned and abandoned.is_set():
-            raise TimeoutError("Planning was cancelled")
-        try:
-            parsed = ask_json(
-                RULES, payload, **({"abandoned": abandoned} if abandoned else {})
-            )
-            result = Plan.model_validate(parsed)
-            _validate_uploads(result, names, initial=not previous)
-            if result.series and interface_requests.requires_matched_stack(text):
-                stacks = [
-                    s.intent for s in result.series if isinstance(s.intent, IntentV2)
-                ]
-                if not stacks:
-                    raise ValueError(
-                        "Preserve the requested matched stack in one intent or clarify"
-                    )
-                for stack in stacks:
-                    interface_requests.check_requested_geometry(text, stack)
-            elif len(result.series) == 1:
-                spec = result.series[0]
-                if spec.intent:
-                    interface_requests.check_requested_geometry(text, spec.intent)
-                elif interface_requests.has_termination(text):
-                    raise ValueError(
-                        "Use an intent for a specific surface termination."
-                    )
-            return result
-        except (ValidationError, ValueError, llm.LLMError) as exc:
-            if isinstance(exc, llm.LLMError) and not str(exc).startswith(
-                "model output is not valid JSON"
-            ):
-                raise
-            if attempt == 2:
-                if isinstance(exc, llm.LLMError):
-                    return Plan(
-                        question="Voyager returned invalid or incomplete JSON after three attempts. Try a smaller request or upload POSCARs."
-                    )
-                if interface_requests.wants_stack(text):
-                    return Plan(
-                        question="I couldn't validate both components. Specify the film, substrate phase, Miller face and allowed strain."
-                    )
-                return Plan(
-                    question="I couldn't validate that plan. Specify the parent, site fractions, and number of orderings or split the sweep."
-                )
-            payload["validation_error"] = str(exc)[:800]
-    raise AssertionError("unreachable")
+    from app import material_tools
+
+    return material_tools.plan(text, base, previous, names, prior_text, abandoned)

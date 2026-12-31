@@ -62,6 +62,7 @@ interface Row {
 }
 export interface Run extends Options {
   updated: number;
+  tool_activity?: {tool: string; detail: string; status: 'running' | 'ok' | 'retry' | 'error'}[];
   choices?: string[];
   alloy_request?: string;
   cache_bundle?: boolean;
@@ -307,7 +308,9 @@ export function useWorkflow(
         }
         setConnection('');
         if (busy(data)) {
-          timer = window.setTimeout(poll, document.hidden ? 6000 : 1200);
+          // Each status includes the entire case list. Give large sweeps time
+          // to make progress between snapshots, including the browser backup.
+          timer = window.setTimeout(poll, document.hidden ? 6000 : data.cases.length >= 1000 ? 4000 : 1200);
         } else if (notify.current === id) {
           notify.current = '';
           finish.current(data);
