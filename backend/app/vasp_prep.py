@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pymatgen.core import Element, Structure
 from pymatgen.io.vasp.inputs import Poscar
 
-from app.validate import _COMMONLY_MAGNETIC_3D_METALS
+from app.validate import _COMMONLY_MAGNETIC_3D_METALS, VerifiedPoscar
 
 Energy = Annotated[float, Field(gt=0, le=10000, allow_inf_nan=False, strict=True)]
 Bound = Annotated[int, Field(gt=0, strict=True)]
@@ -216,7 +216,7 @@ def grid_key(poscar: str) -> tuple[str, ...] | None:
 
 
 def prepare(
-    poscar: str,
+    poscar: str | VerifiedPoscar,
     settings: dict[str, Any] | Settings,
     profiles: list[dict[str, Any] | Profile],
 ) -> dict[str, Any]:
@@ -224,10 +224,12 @@ def prepare(
 
     cfg = Settings.model_validate(settings)
     rules = [Profile.model_validate(p) for p in profiles]
-    lines = poscar.splitlines()
+    parsed = poscar.parsed if isinstance(poscar, VerifiedPoscar) else None
+    text = poscar.text if isinstance(poscar, VerifiedPoscar) else poscar
+    lines = text.splitlines()
     if len(lines) < 9 or not all(Element.is_valid_symbol(e) for e in lines[5].split()):
         raise ValueError("Expected a VASP 5+ POSCAR with explicit species")
-    p = Poscar.from_str(poscar, read_velocities=False)
+    p = parsed if parsed is not None else Poscar.from_str(text, read_velocities=False)
     s = p.structure
     elements = lines[5].split()
     if not len(s) or not elements or elements != p.site_symbols or not s.is_ordered:

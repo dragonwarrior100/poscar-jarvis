@@ -147,6 +147,7 @@ import logging
 import math
 import re
 from collections.abc import Mapping as _AbcMapping
+from copy import copy
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -298,30 +299,64 @@ def _require_structure(obj: Any) -> Structure:
     return obj
 
 
-def _closest_pair(
-    structure: Structure,
-) -> Optional[tuple[float, int, int]]:
-    """Shortest periodic pair distance and its site indices, or ``None``.
+@dataclass(frozen=True)
+class _Neighbors:
+    closest: tuple[float, int, int] | None
+    contacts: tuple[tuple[int, float], ...]
 
-    Uses the full distance matrix (minimum-image aware through
-    ``Lattice.get_all_distances``), which is fine for the ≤ 2000-atom
-    structures this app allows. Structures with fewer than two sites have no
-    pairs and return ``None``.
+
+@dataclass
+class CheckCache:
+    """One campaign's most recent geometry and composition measurements.
+
+    Only immutable inputs and results cross checks. Never retain a Structure,
+    its quadratic distance matrix, atom-specific radii or a validation verdict.
     """
-    if structure.num_sites < 2:
-        return None
-    dist = structure.distance_matrix
+
+    _neighbors: tuple[tuple[bytes, tuple[bool, ...], bytes], _Neighbors] | None = None
+    _charges: (
+        tuple[tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]] | None
+    ) = None
+
+
+def _nearest_neighbors(
+    structure: Structure,
+    cache: CheckCache | None,
+    distances: np.ndarray | None,
+) -> _Neighbors:
+    """One minimum-image calculation for both E001 checks and W901/W902."""
+    n = structure.num_sites
+    if n < 2:
+        return _Neighbors(None, ())
+    key = None
+    if cache is not None:
+        # Include site order and exact float64 bits. Substituting species
+        # leaves the distances unchanged but requires fresh radius checks.
+        key = (
+            structure.lattice.matrix.tobytes(),
+            tuple(structure.lattice.pbc),
+            np.asarray(structure.frac_coords, dtype=np.float64).tobytes(),
+        )
+        previous = cache._neighbors
+        if previous is not None and previous[0] == key:
+            return previous[1]
+    dist = structure.distance_matrix if distances is None else distances
     np.fill_diagonal(dist, np.inf)
-    flat = int(np.argmin(dist))
-    i, j = divmod(flat, dist.shape[1])
-    d = float(dist[i, j])
-    if not math.isfinite(d):  # pragma: no cover - only for n < 2, handled above
-        return None
-    return d, i, j
+    nn_j = np.argmin(dist, axis=1)
+    nn_d = dist[np.arange(n), nn_j]
+    # First tied row, then first tied column, as for a flat argmin.
+    i = int(np.argmin(nn_d))
+    d = float(nn_d[i])
+    pair = (d, i, int(nn_j[i])) if math.isfinite(d) else None
+    result = _Neighbors(pair, tuple(zip(nn_j.tolist(), nn_d.tolist(), strict=True)))
+    if cache is not None and key is not None:
+        cache._neighbors = key, result
+    return result
 
 
 def _nearest_neighbor_ratio_report(
     structure: Structure,
+    neighbors: _Neighbors,
 ) -> tuple[
     Optional[tuple[float, int, int, float]],
     Optional[tuple[float, int, int, float]],
@@ -343,25 +378,16 @@ def _nearest_neighbor_ratio_report(
     matrix is minimum-image aware (``Structure.distance_matrix``), matching
     the hard-floor check above.
     """
-    n = structure.num_sites
-    if n < 2:
+    if not neighbors.contacts:
         return None, None, 0
-    dist = structure.distance_matrix
-    np.fill_diagonal(dist, np.inf)
-    nn_j = np.argmin(dist, axis=1)
-    nn_d = dist[np.arange(n), nn_j]
+    radii = [_COVALENT_RADII.get(site.specie.symbol) for site in structure]
     worst_short: Optional[tuple[float, int, int, float]] = None
     worst_long: Optional[tuple[float, int, int, float]] = None
     skipped = 0
-    for i in range(n):
-        j = int(nn_j[i])
-        d = float(nn_d[i])
+    for i, (j, d) in enumerate(neighbors.contacts):
         if not math.isfinite(d):  # pragma: no cover - n >= 2 guarantees a pair
             continue
-        sym_i = structure[i].specie.symbol
-        sym_j = structure[j].specie.symbol
-        r_i = _COVALENT_RADII.get(sym_i)
-        r_j = _COVALENT_RADII.get(sym_j)
+        r_i, r_j = radii[i], radii[j]
         if r_i is None or r_j is None:
             skipped += 1
             continue
@@ -396,7 +422,10 @@ def _oxi_state_guess_info(structure: Structure) -> str:
     assignment) or an internal pymatgen error both produce an explicit
     "no guess" note.
     """
-    guess = _oxi_state_charges(structure)
+    return _format_oxidation(_oxi_state_charges(structure))
+
+
+def _format_oxidation(guess: dict[str, float] | None) -> str:
     if not guess:
         return "oxidation states: no charge-neutral guess found (info only)"
     pretty = " ".join(f"{el}({val:+g})" for el, val in sorted(guess.items()))
@@ -443,35 +472,50 @@ def _oxi_state_charges(structure: Structure) -> Optional[dict[str, float]]:
     internally) — callers must then fall back to geometry only, never
     fake charges.
     """
-    # Plain element amounts so an oxidized input structure (Na+/Cl-) does not
-    # confuse the guesser.
-    comp = Composition(
-        dict(structure.composition.get_el_amt_dict())
-    ).reduced_composition
+    return _charges_for_amounts(structure.composition.get_el_amt_dict(), None)
+
+
+def _charges_for_amounts(
+    amounts: dict[str, float], cache: CheckCache | None
+) -> dict[str, float] | None:
+    # Keep pymatgen's element ordering to preserve ties between guesses.
+    key = tuple(amounts.items())
+    if cache is not None:
+        previous = cache._charges
+        if previous is not None and previous[0] == key:
+            return dict(previous[1]) or None
+    comp = Composition(amounts).reduced_composition
     # Oxidation-state guessing is combinatorial in the reduced coefficients:
     # large coprime supercells (e.g. a 309-atom heterostructure) can take
     # tens of seconds. It is info-only, so skip it for compositions whose
     # reduced atom count exceeds the cap and report "no guess" instead.
-    if comp.num_atoms > _OXI_GUESS_MAX_REDUCED_ATOMS:
-        return None
     try:
-        # pymatgen treats a single element as neutral. For a mixture its
-        # default candidates are ICSD states, falling back to common ones.
-        # If every possible site charge has the same strict sign, no sum
-        # can be zero. This avoids enumerating e.g. all valences of every
-        # site in a metal alloy. Leave mixed signs and zeros to pymatgen.
-        if len(comp) > 1:
-            states = [
-                el.icsd_oxidation_states or el.common_oxidation_states for el in comp
-            ]
-            if all(states) and (
-                all(min(v) > 0 for v in states) or all(max(v) < 0 for v in states)
-            ):
-                return None
-        guesses = comp.oxi_state_guesses()
-    except Exception as exc:  # noqa: BLE001 - info only, never fatal
+        result = (
+            _guess_charges(comp)
+            if comp.num_atoms <= _OXI_GUESS_MAX_REDUCED_ATOMS
+            else None
+        )
+    except Exception as exc:  # noqa: BLE001 - transient failures are never cached
         log.debug("oxi_state_guesses failed for %s: %s", comp, exc)
         return None
+    if cache is not None:
+        cache._charges = key, tuple(result.items()) if result else ()
+    return result
+
+
+def _guess_charges(comp: Composition) -> dict[str, float] | None:
+    # pymatgen treats a single element as neutral. For a mixture its
+    # default candidates are ICSD states, falling back to common ones.
+    # If every possible site charge has the same strict sign, no sum
+    # can be zero. This avoids enumerating e.g. all valences of every
+    # site in a metal alloy. Leave mixed signs and zeros to pymatgen.
+    if len(comp) > 1:
+        states = [el.icsd_oxidation_states or el.common_oxidation_states for el in comp]
+        if all(states) and (
+            all(min(v) > 0 for v in states) or all(max(v) < 0 for v in states)
+        ):
+            return None
+    guesses = comp.oxi_state_guesses()
     if not guesses:
         return None
     return {str(el): float(val) for el, val in guesses[0].items()}
@@ -510,7 +554,11 @@ def _w103_band(
     return band, height, start
 
 
-def _w103_applies(structure: Structure, normal: Sequence[float]) -> bool:
+def _w103_dipol_c(
+    structure: Structure,
+    normal: Sequence[float],
+    charges: dict[str, float] | None,
+) -> float | None:
     """Asymmetric / polar-surface detector (tasks/task12_design.md, "W103").
 
     Fires when either test trips:
@@ -540,90 +588,37 @@ def _w103_applies(structure: Structure, normal: Sequence[float]) -> bool:
         normal: unit Cartesian normal of the outer planes (the same
             direction the caller measures vacuum along).
 
+        charges: oxidation states already measured for I900.
+
     Returns:
-        ``True`` when the surface looks polar or asymmetric.
+        The fractional DIPOL centre if W103 applies, otherwise None.
     """
-    if structure.num_sites == 0:
-        return False
     packed = _w103_band(structure, normal)
     if packed is None:
-        return False
-    band, _height, _start = packed
+        return None
+    band, height, start = packed
     extent = float(band.max())
     symbols = [site.specie.symbol for site in structure]
     bottom = {
-        sym
-        for sym, b in zip(symbols, band, strict=True)
-        if b <= _W103_PLANE_TOL_ANG
+        sym for sym, b in zip(symbols, band, strict=True) if b <= _W103_PLANE_TOL_ANG
     }
     top = {
         sym
         for sym, b in zip(symbols, band, strict=True)
         if b >= extent - _W103_PLANE_TOL_ANG
     }
-    if bottom != top:
-        return True
-    charges = _oxi_state_charges(structure)
-    if not charges:
-        return False
-    q = np.asarray(
-        [abs(charges.get(sym, 0.0)) for sym in symbols], dtype=float
-    )
-    weight = float(q.sum())
-    if weight <= 0.0 or extent <= 0.0:
-        return False
-    centre = float(np.dot(q, band) / weight)
     geometric_centre = float(band.mean())
-    return abs(centre - geometric_centre) > _W103_CENTER_OFFSET_FRAC * extent
-
-
-def _w103_dipol_c(
-    structure: Structure, normal: Optional[Sequence[float]] = None
-) -> float:
-    """Estimated DIPOL centre, as a fractional coordinate along the normal.
-
-    The centre of charge is ``sum(|q_i| * b_i) / sum(|q_i|)`` over the
-    wrap-aware band positions, with per-site charges taken from the
-    first oxidation-state guess of the composition — an *estimate*, not
-    a DFT-quality number. Charges are weighted by magnitude (never
-    signed) so a centrosymmetric ionic layer such as plain MoS2 keeps
-    its centre at the band midpoint instead of cancelling to zero; this
-    matches the detector in :func:`_w103_applies`. When no guess exists
-    (or all charges are zero) the geometric centre of the band is used
-    instead, exactly as the design prescribes. The result is wrapped
-    into ``[0, 1)`` of the cell period along the normal; ``0.5`` is
-    returned when the normal has no rational period (nothing better is
-    measurable).
-
-    Args:
-        structure: the structure being checked (never mutated).
-        normal: unit Cartesian normal; ``None`` means the default
-            ``geom.c_star_normal`` of the lattice.
-
-    Returns:
-        The fractional coordinate along the normal-axis of the cell.
-    """
-    if structure.num_sites == 0:
-        return 0.5
-    direction = (
-        normal if normal is not None else c_star_normal(structure.lattice)
-    )
-    packed = _w103_band(structure, direction)
-    if packed is None:
-        return 0.5
-    band, height, start = packed
-    symbols = [site.specie.symbol for site in structure]
-    charges = _oxi_state_charges(structure)
-    centre: Optional[float] = None
+    centre = geometric_centre
     if charges:
-        q = np.asarray(
-            [abs(charges.get(sym, 0.0)) for sym in symbols], dtype=float
-        )
+        q = np.asarray([abs(charges.get(sym, 0.0)) for sym in symbols], dtype=float)
         weight = float(q.sum())
         if weight > 0.0:
             centre = float(np.dot(q, band) / weight)
-    if centre is None:
-        centre = float(band.mean())
+    if bottom == top and not (
+        extent > 0.0
+        and abs(centre - geometric_centre) > _W103_CENTER_OFFSET_FRAC * extent
+    ):
+        return None
     return float(np.mod(start + centre, height) / height)
 
 
@@ -863,6 +858,7 @@ def run_checks(
     molecule_reference: Optional[Mapping[str, float]] = None,
     geometry_estimated: bool = False,
     normal: Optional[Sequence[float]] = None,
+    cache: CheckCache | None = None,
 ) -> list[Check]:
     """Run every physicality check; return findings, never raise on them.
 
@@ -915,6 +911,8 @@ def run_checks(
         normal: direction to measure the slab vacuum along, overriding
             the default ``geom.c_star_normal`` (non-orthogonal slab
             cells pass their own normal).
+        cache: optional campaign-local reuse of identical geometric or
+            chemical measurements. Every candidate still runs every check.
 
     Returns:
         The list of :class:`Check` findings in evaluation order.
@@ -1145,11 +1143,10 @@ def run_checks(
 
     # --- E004: full element counts vs the builder's expectation ---
     # Composition only: safe to measure even on a degenerate cell.
+    composition = structure.composition
+    amounts = composition.get_el_amt_dict()
     if expected is not None:
-        actual = {
-            element: int(round(amount))
-            for element, amount in structure.composition.get_el_amt_dict().items()
-        }
+        actual = {element: int(round(amount)) for element, amount in amounts.items()}
         elements = sorted(set(expected) | set(actual))
         wanted = {element: expected.get(element, 0) for element in elements}
         got = {element: actual.get(element, 0) for element in elements}
@@ -1177,9 +1174,13 @@ def run_checks(
     w103_fired = False
     w103_dipol: Optional[float] = None
     w107_fired = False
+    charges = _charges_for_amounts(amounts, cache) if cell_ok else None
     if measurable:
         # --- E001: minimum interatomic distance (hard floor) ---
-        pair = _closest_pair(structure)
+        # Only molecule references also need arbitrary pair distances.
+        distances = structure.distance_matrix if bond_references and n >= 2 else None
+        neighbors = _nearest_neighbors(structure, cache, distances)
+        pair = neighbors.closest
         if pair is not None:
             d, i, j = pair
             sym_i = structure[i].specie.symbol
@@ -1204,7 +1205,7 @@ def run_checks(
         # ratio = d / (r_cov_i + r_cov_j); needs tabulated radii and
         # silently skips atoms whose pair has none (no faked warning).
         worst_short, worst_long, skipped = _nearest_neighbor_ratio_report(
-            structure
+            structure, neighbors
         )
         if skipped:
             log.debug(
@@ -1332,9 +1333,9 @@ def run_checks(
                 normal if normal is not None
                 else c_star_normal(structure.lattice)
             )
-            if _w103_applies(structure, measure_direction):
+            w103_dipol = _w103_dipol_c(structure, measure_direction, charges)
+            if w103_dipol is not None:
                 w103_fired = True
-                w103_dipol = _w103_dipol_c(structure, measure_direction)
                 message = (
                     "polar or asymmetric slab: the two outer faces "
                     "differ; a dipole correction is advised — "
@@ -1531,7 +1532,8 @@ def run_checks(
         # distance in the structure (minimum image) and compared with
         # the reference length; a change beyond 2% is reported. Bonds
         # whose elements are absent are skipped, never faked.
-        if bond_references:
+        if bond_references and distances is not None:
+            np.fill_diagonal(distances, np.inf)
             for key, sym_a, sym_b, reference in bond_references:
                 sites_a = [
                     i
@@ -1554,17 +1556,7 @@ def run_checks(
                         key, sym_a, sym_b,
                     )
                     continue
-                if sym_a == sym_b:
-                    sub = structure.distance_matrix[np.ix_(sites_a, sites_a)]
-                    sub = sub.copy()
-                    np.fill_diagonal(sub, np.inf)
-                    d_min = float(sub.min())
-                else:
-                    d_min = float(
-                        structure.distance_matrix[
-                            np.ix_(sites_a, sites_b)
-                        ].min()
-                    )
+                d_min = float(distances[np.ix_(sites_a, sites_b)].min())
                 if not math.isfinite(d_min):
                     continue
                 deviation = abs(d_min - reference) / reference
@@ -1586,7 +1578,7 @@ def run_checks(
                     )
 
         # --- W107: magnetic hints (molecular O2, magnetic 3d metals) ---
-        element_symbols = set(structure.composition.get_el_amt_dict())
+        element_symbols = set(amounts)
         o2_atoms: list[int] = []
         if "O" in element_symbols:
             try:
@@ -1641,7 +1633,7 @@ def run_checks(
             Check(
                 code="I900",
                 severity="info",
-                message=_oxi_state_guess_info(structure),
+                message=_format_oxidation(charges),
             )
         )
 
@@ -1672,16 +1664,15 @@ def run_checks(
                 )
             )
 
-    n_errors = sum(1 for c in checks if c.severity == "error")
-    n_warnings = sum(1 for c in checks if c.severity == "warning")
-    log.info(
-        "checked %s: %d sites, volume %.1f Å³, %d error(s), %d warning(s)",
-        structure.composition.reduced_formula,
-        n,
-        volume,
-        n_errors,
-        n_warnings,
-    )
+    if log.isEnabledFor(logging.INFO):
+        log.info(
+            "checked %s: %d sites, volume %.1f Å³, %d error(s), %d warning(s)",
+            composition.reduced_formula,
+            n,
+            volume,
+            sum(1 for c in checks if c.severity == "error"),
+            sum(1 for c in checks if c.severity == "warning"),
+        )
     return checks
 
 
@@ -1836,6 +1827,13 @@ def _grouped_for_poscar(
     if order == list(range(work.num_sites)):
         return work, sd
 
+    if type(work) is Structure and not work.properties and not work.site_properties:
+        # Only the order changes. The sites are read-only here and Poscar
+        # immediately builds its own structure from them.
+        grouped = copy(work)
+        grouped.sites = [work[i] for i in order]
+        return grouped, sd
+
     grouped = Structure(
         work.lattice,
         [work[i].specie for i in order],
@@ -1887,22 +1885,35 @@ def write_poscar(
     return poscar.get_str(direct=(coords == "direct"))
 
 
-def round_trip(poscar_text: str) -> Structure:
-    """Parse POSCAR text back into a pymatgen ``Structure``.
+@dataclass(frozen=True)
+class VerifiedPoscar:
+    """Keep the exact text and its round-trip parse together during staging."""
+
+    text: str
+    parsed: Poscar
+
+
+def _parse_poscar(poscar_text: str) -> Poscar:
+    """Parse POSCAR text back into a pymatgen ``Poscar``.
 
     Raises:
         ValueError: the text is not a parseable POSCAR (pymatgen's parse
             error is chained and surfaced verbatim).
     """
     try:
-        return Poscar.from_str(poscar_text).structure
+        return Poscar.from_str(poscar_text)
     except ValueError:
         raise
     except Exception as exc:  # noqa: BLE001 - normalise pymatgen parse errors
         raise ValueError(f"could not parse POSCAR text: {exc}") from exc
 
 
-def assert_round_trip(structure: Structure, poscar_text: str) -> None:
+def round_trip(poscar_text: str) -> Structure:
+    """Parse the written text back into a structure."""
+    return _parse_poscar(poscar_text).structure
+
+
+def assert_round_trip(structure: Structure, poscar_text: str) -> VerifiedPoscar:
     """Assert the POSCAR text reproduces ``structure``'s composition.
 
     Both the per-element amounts and the reduced formula must match; the
@@ -1913,11 +1924,11 @@ def assert_round_trip(structure: Structure, poscar_text: str) -> None:
         ValueError: the parsed composition differs from the input.
     """
     _require_structure(structure)
-    parsed = round_trip(poscar_text)
+    parsed = _parse_poscar(poscar_text)
     original = Composition(
         dict(structure.composition.get_el_amt_dict())
     )
-    got = Composition(dict(parsed.composition.get_el_amt_dict()))
+    got = Composition(dict(parsed.structure.composition.get_el_amt_dict()))
     if original != got or (
         original.reduced_formula != got.reduced_formula
     ):
@@ -1926,10 +1937,12 @@ def assert_round_trip(structure: Structure, poscar_text: str) -> None:
             f"{original.reduced_formula} ({original.formula}), parsed back "
             f"{got.reduced_formula} ({got.formula})"
         )
+    return VerifiedPoscar(poscar_text, parsed)
 
 
 __all__ = [
     "Check",
+    "VerifiedPoscar",
     "MIN_DIST_ANG",
     "MIN_LATTICE_VECTOR_ANG",
     "assert_round_trip",

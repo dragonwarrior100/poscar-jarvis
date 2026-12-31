@@ -94,6 +94,7 @@ The browser keeps up to 50 Builder versions and 40 recent Workflow IDs on this d
 
 - **Download POSCAR** uses the exact displayed structure, even when S3 is down.
 - Workflow saves the last status while you watch. Keep the page open until **Saved in this browser** appears for a finished run. It saves case previews, VASP details and a copy of the ZIP for runs without submitted profiles. Export archives containing scripts yourself. Profile storage remains opt-in.
+- The browser can fetch 64 small case previews at a time. It saves them in the same groups of eight as earlier releases. Large structures and older servers use the smaller requests.
 - A live server record takes priority. **Saved copy** means a read-only snapshot. **Use request** copies the request and settings into a new draft with Gaudi off. Attach any files needed and supply missing context for a revision. This draft never resumes or relaunches jobs. Open the active server run to check for a recoverable Studio job before starting a new one.
 - Older entries can contain just an ID. **Forget this run** removes an unavailable entry. **Clear** in Builder or Workflow removes that history from this browser. It leaves files on the server untouched.
 
@@ -120,6 +121,13 @@ Press Enter for the full run. For a shorter first test, append **in 25% steps** 
 Python builds a conventional 32-site Ni cell and counts the integer Fe, Ni, Zn and Cr populations that sum to 32. Zero counts are allowed. The full grid has 6,545 compositions × 3 orderings = 19,635 attempts. Each of the four pure endpoints has a single possible ordering, leaving at most 19,627 distinct inputs. The app skips exact repeats. Some remaining arrangements may be symmetry equivalent. All start on the same unrelaxed Ni lattice.
 
 JARVIS checks every candidate and parses each generated POSCAR back into a structure. It reuses a bond graph analysis when the cell, site count and periodic bonds match. When the shortest bonds alone connect every site in three dimensions, additional bonds cannot change that classification. A mixture whose possible oxidation states are all strictly positive or all strictly negative has no charge-neutral assignment in that model. JARVIS can report that directly. Consecutive unrelaxed grid orderings with identical cell, species groups, counts and site positions can share VASP settings. Every arrangement keeps its own coordinates and validation record.
+
+### What speeds up other workflows
+
+- For substitutions on a fixed parent, JARVIS can reuse site replacements. It reruns the chemistry checks on every candidate. Within a batch, nearest-neighbor distances can be reused only for exactly matching lattice vectors, periodic boundaries and ordered fractional coordinates.
+- With Gaudi set to **Skip**, JARVIS prepares VASP inputs from the POSCAR it just read back and saves the case once. Each case is ready to inspect as soon as that write finishes.
+- For Studio jobs, the original file stays available for recovery. Bulk preflight parses each input once. On import, JARVIS checks the returned geometry, constraints and selection. It reuses the input parse only when the returned POSCAR is identical. Screening groups still come from the original inputs.
+- These changes affect preparation, import and export. They leave the MLIP force target, step count and VASP settings unchanged.
 
 This shortcut works without Voyager or Materials Project for simple bulk FCC sweeps with two to four elements and up to 128 sites. Python expands the grid as it builds. The case list shows 50 rows per page and searches across generated cases. The entire grid runs as one workflow. Allow enough memory, disk space and time for the results and ZIP.
 

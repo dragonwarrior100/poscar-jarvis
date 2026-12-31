@@ -6,12 +6,13 @@ import hashlib
 import random
 from collections import Counter
 from collections.abc import Iterator
+from copy import copy
 from dataclasses import dataclass
 
 import numpy as np
 from ase import build as ase_build
 from pymatgen.analysis.adsorption import AdsorbateSiteFinder
-from pymatgen.core import Structure
+from pymatgen.core import PeriodicSite, Structure
 from pymatgen.io.ase import AseAtomsAdaptor
 from pymatgen.io.vasp import Poscar
 
@@ -82,6 +83,11 @@ def expand(plan: Plan, seed: int) -> Iterator[Candidate]:
 
 
 def parse_poscar(raw: str) -> Structure:
+    return parse_verified(raw).parsed.structure
+
+
+def parse_verified(raw: str) -> validate.VerifiedPoscar:
+    """Validate an input and retain its exact text for the next VASP check."""
     rows = raw.strip().splitlines()
     if len(rows) < 9 or any(x not in ELEMENTS for x in rows[5].split()):
         raise ValueError("Use a VASP 5/6 POSCAR with a species line")
@@ -102,7 +108,8 @@ def parse_poscar(raw: str) -> Structure:
         )
     ):
         raise ValueError("Incomplete coordinates or selective dynamics")
-    s = Poscar.from_str(raw, read_velocities=False).structure
+    parsed = Poscar.from_str(raw, read_velocities=False)
+    s = parsed.structure
     if len(s) != sum(counts) or not np.isfinite(s.cart_coords).all():
         raise ValueError("Invalid coordinates")
     # Reject pathological cells before constructing a periodic neighbor graph.
@@ -113,13 +120,14 @@ def parse_poscar(raw: str) -> Structure:
         or max(s.lattice.reciprocal_lattice_crystallographic.abc) > 2
     ):
         raise ValueError("Invalid or nearly singular cell")
-    return s
+    return validate.VerifiedPoscar(raw, parsed)
 
 
 def flags(s: Structure) -> np.ndarray:
-    return np.asarray(
-        s.site_properties.get("selective_dynamics", np.ones((len(s), 3))), dtype=bool
-    )
+    props = s.site_properties
+    if "selective_dynamics" not in props:
+        return np.ones((len(s), 3), dtype=bool)
+    return np.asarray(props["selective_dynamics"], dtype=bool)
 
 
 def _surface(spec: Surface) -> builder.BuildOutput:
@@ -225,8 +233,37 @@ def exact_counts(fractions: dict[str, float], n: int, host: str) -> dict[str, in
     return counts
 
 
-def _mix(s: Structure, spec: Series, item: Candidate) -> int:
-    pool = eligible_sites(s, spec)
+class _MixTemplate:
+    """Sites for one fixed parent. Replacements never mutate shared sites."""
+
+    def __init__(self, parent: Structure, spec: Series):
+        self.parent = parent
+        self.selection = self.selection_key(spec)
+        self.pool = eligible_sites(parent, spec)
+        self.counts = Counter(site.specie.symbol for site in parent)
+        self.replacements: dict[tuple[int, str], PeriodicSite] = {}
+
+    @staticmethod
+    def selection_key(spec: Series) -> tuple:
+        return (
+            spec.host,
+            spec.top_layers,
+            spec.mobile_only,
+            tuple(spec.site_ids) if spec.site_ids is not None else None,
+        )
+
+    def new_structure(self) -> Structure:
+        # Structure.sites assigns a new list. Changes below replace entries
+        # in this list only. The template stays private to this Factory.
+        structure = copy(self.parent)
+        structure.sites = self.parent.sites
+        return structure
+
+
+def _mix(
+    s: Structure, spec: Series, item: Candidate, template: _MixTemplate | None = None
+) -> int:
+    pool = template.pool.copy() if template else eligible_sites(s, spec)
     if spec.grid and spec.grid.sites != len(pool):
         raise ValueError("Eligible site count changed after grid planning")
     counts = exact_counts(item.fractions, len(pool), spec.host)
@@ -234,7 +271,13 @@ def _mix(s: Structure, spec: Series, item: Candidate) -> int:
     for symbol, n in sorted(counts.items()):
         for _ in range(n):
             i = pool.pop()
-            s.replace(i, symbol, properties=s[i].properties)
+            key = (i, symbol)
+            if template and key in template.replacements:
+                s.sites[i] = template.replacements[key]
+            else:
+                s.replace(i, symbol, properties=s[i].properties)
+                if template and len(template.replacements) < 8192:
+                    template.replacements[key] = s[i]
     return sum(counts.values())
 
 
@@ -298,10 +341,17 @@ def _adsorb(s: Structure, guest: Adsorbate) -> str:
 
 
 def checked(
-    s: Structure, *, slab: bool = False, counts: dict | None = None
+    s: Structure,
+    *,
+    slab: bool = False,
+    counts: dict | None = None,
+    cache: validate.CheckCache | None = None,
 ) -> list[dict]:
     checks = validate.run_checks(
-        s, periodic=[True, True, False] if slab else None, expected_counts=counts
+        s,
+        periodic=[True, True, False] if slab else None,
+        expected_counts=counts,
+        cache=cache,
     )
     for c in checks:
         if c.severity == "error":
@@ -323,6 +373,8 @@ class Factory:
         self.plan = plan
         self.uploads = uploads
         self.cache: dict[tuple, builder.BuildOutput] = {}
+        self.check_cache = validate.CheckCache()
+        self._mix_template: _MixTemplate | None = None
 
     @staticmethod
     def cache_key(spec: Series, item: Candidate) -> tuple[int, int | None]:
@@ -389,13 +441,34 @@ class Factory:
         return s
 
     def build(self, item: Candidate) -> dict:
+        return self.build_verified(item)[0]
+
+    def build_verified(self, item: Candidate) -> tuple[dict, validate.VerifiedPoscar]:
         spec = self.plan.series[item.series]
-        s = self.prepare(item)
         parent = self.source(spec, item)
-        expected = Counter(x.specie.symbol for x in s)
+        template = None
+        if (
+            item.fractions
+            and not item.guest
+            and not spec.operations
+            and type(parent.structure) is Structure
+            and self.cache_key(spec, item)[1] is None
+        ):
+            template = self._mix_template
+            if (
+                template is None
+                or template.parent is not parent.structure
+                or template.selection != template.selection_key(spec)
+            ):
+                template = self._mix_template = _MixTemplate(parent.structure, spec)
+            s = template.new_structure()
+            expected = template.counts.copy()
+        else:
+            s = self.prepare(item)
+            expected = Counter(x.specie.symbol for x in s)
         extra = []
         if item.fractions:
-            n = _mix(s, spec, item)
+            n = _mix(s, spec, item, template)
             extra.append(
                 f"Applied exact fractions over {n} eligible {spec.host} sites."
             )
@@ -432,7 +505,7 @@ class Factory:
                 )
             )
         )
-        checks = checked(s, slab=slab, counts=dict(+expected))
+        checks = checked(s, slab=slab, counts=dict(+expected), cache=self.check_cache)
         notes = parent.assumptions
         if isinstance(spec.intent, IntentV2):
             # Substitution and adsorbates preserve the matched in-plane lattice.
@@ -458,7 +531,7 @@ class Factory:
                 else None,
                 coords=spec.intent.output.coords if spec.intent else "direct",
             )
-        validate.assert_round_trip(s, poscar)
+        verified = validate.assert_round_trip(s, poscar)
         # Element-dependent validation belongs to the final composition.
         # Preserve builder notes, but replace obsolete parent check messages.
         inherited = parent.warnings
@@ -484,4 +557,4 @@ class Factory:
             "family": item.family,
             "nsites": len(s),
             "formula": s.composition.reduced_formula,
-        }
+        }, verified

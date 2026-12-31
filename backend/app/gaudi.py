@@ -15,6 +15,7 @@ from collections.abc import Callable
 
 import httpx
 import numpy as np
+from pymatgen.core import Structure
 
 from app.campaign_structures import checked, flags, parse_poscar
 
@@ -208,19 +209,25 @@ def _monitor(
         _wait(3, stop)
 
 
-def _verify(original: str, final: str, cell: str, slab: bool = False) -> list[dict]:
-    a, b = parse_poscar(original), parse_poscar(final)
-    if list(a.species) != list(b.species) or not np.array_equal(flags(a), flags(b)):
+def _verify(
+    original: str, final: str, cell: str, slab: bool = False
+) -> tuple[list[dict], Structure, np.ndarray]:
+    """Check the final structure and keep the parsed original for screening."""
+    a = parse_poscar(original)
+    b = a if final == original else parse_poscar(final)
+    free = flags(a)
+    if b is not a and (a.species != b.species or not np.array_equal(free, flags(b))):
         raise ValueError("Gaudi changed species order or constraints")
     if cell == "fixed":
         if not np.allclose(a.lattice.matrix, b.lattice.matrix, atol=1e-6, rtol=0):
             raise ValueError("Gaudi changed the fixed cell")
-    elif not flags(a).all():
+    elif not free.all():
         raise ValueError("Bulk relaxation cannot have constraints")
-    shift = a.frac_coords - b.frac_coords
-    if np.any(np.abs((shift - np.rint(shift))[~flags(a)]) > 1e-6):
-        raise ValueError("Gaudi changed frozen coordinates")
-    return checked(b, slab=slab)
+    if not free.all():
+        shift = a.frac_coords - b.frac_coords
+        if np.any(np.abs((shift - np.rint(shift))[~free]) > 1e-6):
+            raise ValueError("Gaudi changed frozen coordinates")
+    return checked(b, slab=slab), a, free
 
 
 def _number(value: object) -> float:
@@ -233,10 +240,15 @@ def read_results(
     blob: bytes, cases: dict[str, dict], expected: dict | None = None
 ) -> tuple[dict, dict]:
     """Reconcile by original bytes instead of untrusted file order. Never extract archive paths."""
-    pending = defaultdict(list)
+    # Ordered dictionaries preserve the previous last-in-first-out fallback
+    # and avoid repeated linear searches when many inputs are identical.
+    pending: dict[str, dict[str, None]] = defaultdict(dict)
     for cid, case in cases.items():
-        pending[case["sha"]].append(cid)
+        pending[case["sha"]][cid] = None
+    unambiguous: set[str] = set()
     resolved = {}
+    minima = {}
+    fingerprints = {}
     with zipfile.ZipFile(io.BytesIO(blob)) as z:
         # A Studio result can include originals, finals, VASP copies,
         # logs and metadata for each input. Scale with our saved input
@@ -306,14 +318,18 @@ def read_results(
                 raise ValueError("Studio source hashes do not match this workflow")
             name = r["case"].split("/")[-1]
             if name in matches:
-                matches.remove(name)
+                del matches[name]
                 cid = name
-            elif len({cases[i]["family"] for i in matches}) > 1:
-                raise ValueError(
-                    "Identical inputs across families require the original case folders"
-                )
             else:
-                cid = matches.pop()
+                # Matches only shrink. Once a hash has a single possible
+                # family, all later unnamed matches are also unambiguous.
+                if sha not in unambiguous:
+                    if len({cases[i]["family"] for i in matches}) > 1:
+                        raise ValueError(
+                            "Identical inputs across families require the original case folders"
+                        )
+                    unambiguous.add(sha)
+                cid, _ = matches.popitem()
             if r["status"] == "ERROR":
                 resolved[cid] = {
                     "selection": "error",
@@ -322,15 +338,14 @@ def read_results(
                 continue
             if r.get("cell") != opts["cell"]:
                 raise ValueError("Inconsistent cell policy in Studio output")
-            final = read(folder + "POSCAR").decode()
-            checks = _verify(
-                cases[cid]["poscar"], final, opts["cell"], cases[cid].get("slab", False)
+            case = cases[cid]
+            final_bytes = read(folder + "POSCAR")
+            final = final_bytes.decode()
+            checks, original, free = _verify(
+                case["poscar"], final, opts["cell"], case.get("slab", False)
             )
             selection = r["selection"]
-            if (
-                selection in SELECTED
-                and read(f"for-vasp/{uid}/POSCAR") != final.encode()
-            ):
+            if selection in SELECTED and read(f"for-vasp/{uid}/POSCAR") != final_bytes:
                 raise ValueError(
                     "Shortlisted geometry differs from the reviewed Studio output"
                 )
@@ -360,27 +375,30 @@ def read_results(
                 "note": str(r.get("notes", ""))[:500],
                 "studio_case": uid,
             }
-    minima = {}
-    fingerprints = {}
-    for cid, row in resolved.items():
-        if row["selection"] in {"error", "review"}:
-            continue
-        case = cases[cid]
-        a = parse_poscar(case["poscar"])
-        f = flags(a)
-        signature = (
-            case["family"],
-            tuple(a.species),
-            f.tobytes(),
-            a.frac_coords[~f].round(6).tobytes(),
-            a.lattice.matrix.round(7).tobytes() if opts["cell"] == "fixed" else None,
-        )
-        group = row["group"]
-        if mode == "screen" and fingerprints.setdefault(group, signature) != signature:
-            raise ValueError(
-                "Studio mixed comparison families, species, fixed geometries or cells"
-            )
-        minima[group] = min(minima.get(group, math.inf), row["energy_eV"])
+            if selection == "review":
+                continue
+            # Every accepted result still needs its original family.
+            family = case["family"]
+            if mode == "screen":
+                # Compare the original geometries only. Relaxed coordinates
+                # or relaxed cells must never influence group membership.
+                signature = (
+                    family,
+                    tuple(original.species),
+                    free.tobytes(),
+                    original.frac_coords[~free].round(6).tobytes(),
+                    original.lattice.matrix.round(7).tobytes()
+                    if opts["cell"] == "fixed"
+                    else None,
+                )
+                group = resolved[cid]["group"]
+                if fingerprints.setdefault(group, signature) != signature:
+                    raise ValueError(
+                        "Studio mixed comparison families, species, fixed geometries or cells"
+                    )
+                minima[group] = min(
+                    minima.get(group, math.inf), resolved[cid]["energy_eV"]
+                )
     if mode == "screen":
         for row in resolved.values():
             if row["selection"] not in {"error", "review"}:

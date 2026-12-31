@@ -16,6 +16,7 @@ import uuid
 import zipfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from typing import Annotated, Literal, Self
@@ -33,6 +34,7 @@ from app import (
     literature,
     llm,
     material_tools,
+    validate,
     vasp_prep,
     workflow_ai,
 )
@@ -205,8 +207,16 @@ def _bundle(folder: Path, state: dict, details: dict, files: dict) -> None:
                 for n, p in enumerate(state["papers"], 1)
             ),
         )
+
+        def small_file(path: str, text: str) -> None:
+            # Deflating thousands of tiny entries can cost more than it saves.
+            codec = zipfile.ZIP_STORED if len(text) <= 64 else zipfile.ZIP_DEFLATED
+            z.writestr(path, text, compress_type=codec)
+
         for name, value in files.items():
-            z.writestr("studio/" + name, value)
+            small_file("studio/" + name, value)
+        last_deck = None
+        recommendation = ""
         for cid, detail in details.items():
             root = "all/" + cid + "/"
             z.writestr(root + "POSCAR.original", detail["original"])
@@ -222,17 +232,22 @@ def _bundle(folder: Path, state: dict, details: dict, files: dict) -> None:
             if not detail.get("vasp"):
                 continue
             v = detail["vasp"]
-            put(
-                root + "recommendation.json",
-                {k: value for k, value in v.items() if k != "script"},
-            )
+            if v is not last_deck:
+                recommendation = json.dumps(
+                    {k: value for k, value in v.items() if k != "script"},
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                )
+                last_deck = v
+            z.writestr(root + "recommendation.json", recommendation)
             if not detail.get("stage"):
                 continue
             root = "VASP/" + cid + "/"
             z.writestr(root + "POSCAR", detail["poscar"])
             z.writestr(root + "INCAR", v["incar"])
-            z.writestr(root + "KPOINTS", v["kpoints"])
-            z.writestr(root + "POTCAR.spec", "\n".join(v["potentials"]) + "\n")
+            small_file(root + "KPOINTS", v["kpoints"])
+            small_file(root + "POTCAR.spec", "\n".join(v["potentials"]) + "\n")
             if v["script"]:
                 z.writestr(root + "submit.sh", v["script"])
     tmp.replace(folder / "bundle.zip")
@@ -301,7 +316,14 @@ class Campaign:
         if message and message not in self.state["notes"]:
             self.state["notes"].append(message)
 
-    def update(self, row: dict, case: dict, result: dict | None = None) -> None:
+    def update(
+        self,
+        row: dict,
+        case: dict,
+        result: dict | None = None,
+        *,
+        verified: validate.VerifiedPoscar | None = None,
+    ) -> None:
         """Only validated candidates reach this point. Keep raw input and relaxed POSCAR."""
         cid = row["id"]
         detail = {**case, "original": case["poscar"], "stage": False, "vasp": None}
@@ -354,8 +376,15 @@ class Campaign:
                 if cache is not None and key is not None and key in cache:
                     deck = cache[key]
                 else:
+                    source = (
+                        verified
+                        if result is None
+                        and verified is not None
+                        and verified.text == detail["poscar"]
+                        else detail["poscar"]
+                    )
                     deck = vasp_prep.prepare(
-                        detail["poscar"], self.req.settings, self.req.profiles
+                        source, self.req.settings, self.req.profiles
                     )
                     if cache is not None and key is not None:
                         cache.clear()  # replicas are consecutive
@@ -365,8 +394,8 @@ class Campaign:
             except Exception as exc:  # noqa: BLE001 - one failed deck must not discard the batch
                 self.partial = True
                 row.update(status="review", error=_message(exc))
-        self.details[cid] = detail
         _save(self.folder / (cid + ".json"), detail)
+        self.details[cid] = detail
 
     def make_plan(
         self, parent: dict, prior: Plan | None, prior_text: str | None
@@ -442,7 +471,11 @@ class Campaign:
         factory = structures.Factory(plan, [u.poscar for u in req.inputs])
         factory.cache.update(self.source_cache)
         rows: list[dict] = []
-        stage = "Building structures"
+        stage = (
+            "Building structures and VASP inputs"
+            if req.mode == "off"
+            else "Building structures"
+        )
         if any(isinstance(s.intent, IntentV2) or s.layers for s in plan.series):
             stage = "Matching in-plane cells and checking strain"
         self.activity(
@@ -467,7 +500,7 @@ class Campaign:
                 for attempt in range(8 if retry_mix else 1):
                     self.stop()
                     seed = (item.seed + attempt * 256) % 2**32
-                    case = factory.build(replace(item, seed=seed))
+                    case, verified = factory.build_verified(replace(item, seed=seed))
                     # Ignore the seed/comment without retaining a second POSCAR
                     # for every candidate in the duplicate index.
                     body = case["poscar"].partition("\n")[2]
@@ -479,23 +512,30 @@ class Campaign:
                         status="duplicate", selection="same input as " + seen[signature]
                     )
                 else:
+                    if req.mode == "off":
+                        # The round-trip parse is still in hand. Prepare the
+                        # final record now, avoiding a second parse and write.
+                        self.update(row, case, verified=verified)
+                    else:
+                        # Studio recovery needs the original before submission.
+                        seed_detail = {
+                            **case,
+                            "original": case["poscar"],
+                            "stage": False,
+                            "vasp": None,
+                        }
+                        _save(self.folder / (item.id + ".json"), seed_detail)
+                        self.details[item.id] = seed_detail
+                        row.update(status="built")
                     seen[signature] = item.id
                     self.cases[item.id] = case
-                    seed_detail = {
-                        **case,
-                        "original": case["poscar"],
-                        "stage": False,
-                        "vasp": None,
-                    }
-                    _save(self.folder / (item.id + ".json"), seed_detail)
-                    self.details[item.id] = seed_detail
-                    row.update(
-                        status="built", formula=case["formula"], nsites=case["nsites"]
-                    )
+                    row.update(formula=case["formula"], nsites=case["nsites"])
             except Cancelled:
                 raise
             except Exception as exc:  # noqa: BLE001 - keep per-candidate build errors isolated
                 self.partial = True
+                row.pop("selection", None)
+                row.pop("profile", None)
                 row.update(status="error", error=_message(exc))
             self.progress(i)
         self.activity(
@@ -522,15 +562,13 @@ class Campaign:
 
         if req.cell == "bulk":
             for c in self.cases.values():
-                s = structures.parse_poscar(c["poscar"])
+                verified = structures.parse_verified(c["poscar"])
                 if (
                     c.get("slab")
                     or c.get("molecule")
                     or req.settings.geometry in {"molecule", "slab"}
-                    or not structures.flags(s).all()
-                    or vasp_prep.prepare(c["poscar"], {"geometry": "auto"}, [])[
-                        "geometry"
-                    ]
+                    or not structures.flags(verified.parsed.structure).all()
+                    or vasp_prep.prepare(verified, {"geometry": "auto"}, [])["geometry"]
                     != "bulk"
                 ):
                     raise ValueError(
@@ -754,16 +792,17 @@ class Campaign:
         self.activity(
             "Prepare VASP", "Checking inputs and matching Slurm profiles", "running"
         )
-        self.checkpoint(stage="Preparing VASP inputs", done=0)
-        for i, row in enumerate(self.state["cases"], 1):
-            self.stop()
-            cid = row["id"]
-            if cid in self.cases:
-                if advanced and not results:
-                    row.update(status="review", selection="awaiting Studio")
-                else:
-                    self.update(row, self.cases[cid], results.get(cid))
-            self.progress(i)
+        if advanced:
+            self.checkpoint(stage="Preparing VASP inputs", done=0)
+            for i, row in enumerate(self.state["cases"], 1):
+                self.stop()
+                cid = row["id"]
+                if cid in self.cases:
+                    if not results:
+                        row.update(status="review", selection="awaiting Studio")
+                    else:
+                        self.update(row, self.cases[cid], results.get(cid))
+                self.progress(i)
         ready = [d for d in self.details.values() if d.get("stage")]
         self.activity(
             "Prepare VASP",
@@ -1069,16 +1108,44 @@ def case_detail(uid: ID, cid: CASE) -> dict:
     }
 
 
-@router.get("/{uid}/history")
-def history(uid: ID, offset: Annotated[int, Field(ge=0)] = 0) -> dict:
-    """Read a small page of final previews. case_detail excludes submit scripts."""
+@lru_cache(maxsize=4)
+def _history_ids(
+    uid: str, _revision: tuple[Path, int, int, int, int, int]
+) -> tuple[str | None, ...]:
+    """Cache only final case IDs, keeping gaps for errors and duplicates."""
     state = status(uid)
     if state["status"] in ACTIVE:
         raise HTTPException(409, "Previews are still changing")
+    return tuple(row["id"] if row.get("formula") else None for row in state["cases"])
+
+
+@router.get("/{uid}/history")
+def history(
+    uid: ID,
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=64)] = 8,
+) -> dict:
+    """Page through final previews. The default preserves eight-row clients."""
+    # Recheck the file on every request. Atomic status updates replace the
+    # inode. A deleted run must stay unavailable even if its index was cached.
+    path = ROOT / uid / "status.json"
+    try:
+        info = path.stat()
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Run or candidate not found") from exc
+    revision = (
+        path,
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+    ids = _history_ids(uid, revision)
     return {
-        row["id"]: case_detail(uid, row["id"])
-        for row in state["cases"][offset : offset + 8]
-        if row.get("formula")
+        cid: case_detail(uid, cid)
+        for cid in ids[offset : offset + limit]
+        if cid is not None
     }
 
 

@@ -149,7 +149,8 @@ async function readRun(id: string, signal: AbortSignal): Promise<Run> {
   }
 }
 
-const historyPage = (index: number) => 'page-' + (index - index % 8);
+const PAGE_SIZE = 8;
+const historyPage = (index: number) => 'page-' + (index - index % PAGE_SIZE);
 async function savedCase(run: Run, cid: string, key: string): Promise<Detail> {
   const page = historyPage(run.cases.findIndex(c => c.id === cid));
   const batch = await readHistory<Record<string, Detail>>(run.id, page);
@@ -172,20 +173,47 @@ async function cacheRun(run: Run): Promise<string> {
     const hasZip = ['partial', 'complete'].includes(run.status);
     if (await readHistory<number>(id, 'ready') !== updated || !updated) {
       let incomplete = false;
-      for (let offset = 0; offset < cases.length; offset += 8) {
+      // Fetch small structures together, retaining the eight-row IndexedDB
+      // layout so a previous browser backup can still be opened.
+      let batchSize = 64;
+      for (let offset = 0; offset < cases.length;) {
         if (signal.aborted) return '';
-        const rows = cases.slice(offset, offset + 8).filter(c => c.formula);
-        if (!rows.length) continue;
-        try {
-          const page = await request<Record<string, Detail>>(path(id) + '/history?offset=' + offset, {signal});
-          if (!rows.every(c => page[c.id]?.build?.poscar)) throw new Error('Incomplete page');
-          if (signal.aborted) return '';
-          await writeHistory(id, historyPage(offset), page);
-        } catch (err) {
-          if (signal.aborted) return '';
-          incomplete = true;
-          if (err instanceof WorkflowHttpError && err.status === 404) break;
+        const batch = cases.slice(offset, offset + batchSize);
+        const large = batch.some(c => c.formula && (!c.nsites || c.nsites > 128));
+        const limit = large || batch.length <= PAGE_SIZE ? PAGE_SIZE : batchSize;
+        const rows = batch.slice(0, limit);
+        if (rows.some(c => c.formula)) {
+          const url = path(id) + '/history?offset=' + offset;
+          let page: Record<string, Detail>;
+          try {
+            page = await request(limit === PAGE_SIZE ? url : url + '&limit=' + limit, {signal});
+            if (rows.some(c => c.formula && !page[c.id]?.build?.poscar)) throw new Error('Incomplete page');
+          } catch (err) {
+            if (signal.aborted) return '';
+            // An older server may ignore limit. Retry the same offset on
+            // its original API, including when it only returned eight rows.
+            if (limit > PAGE_SIZE) {
+              batchSize = PAGE_SIZE;
+              continue;
+            }
+            incomplete = true;
+            if (err instanceof WorkflowHttpError && err.status === 404) break;
+            offset += limit;
+            continue;
+          }
+          for (let i = 0; i < rows.length; i += PAGE_SIZE) {
+            if (signal.aborted) return '';
+            const group = rows.slice(i, i + PAGE_SIZE).filter(c => c.formula);
+            if (!group.length) continue;
+            const records = Object.fromEntries(group.map(c => [c.id, page[c.id]]));
+            try {
+              await writeHistory(id, historyPage(offset + i), records);
+            } catch {
+              incomplete = true;
+            }
+          }
         }
+        offset += limit;
       }
       // Only the server can attest that this archive contains no submit scripts.
       if (hasZip && run.cache_bundle) {
