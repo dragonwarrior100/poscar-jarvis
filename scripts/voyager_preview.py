@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 SOURCE = Path(__file__).resolve().parents[1] / "k8s/preview/POSCAR-JARVIS-Voyager.yaml"
-PACKAGE = "ghcr.io/dragonwarrior100/poscar-jarvis-preview"
+PACKAGE = "ghcr.io/dragonwarrior100/poscar-jarvis"
 LIMIT = 128_000
 
 
@@ -18,7 +18,7 @@ def render(digest: str | None = None, pull_secret: str | None = None) -> str:
             raise ValueError(
                 "Supply the published sha256 digest from the preview build."
             )
-        text = text.replace(f"{PACKAGE}:workflow", f"{PACKAGE}@{digest}")
+        text = text.replace(f"{PACKAGE}:workflow-preview", f"{PACKAGE}@{digest}")
     if pull_secret is not None:
         if len(pull_secret) > 253 or not all(
             re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", part)
@@ -33,7 +33,7 @@ def render(digest: str | None = None, pull_secret: str | None = None) -> str:
         raise ValueError("Voyager's 128 KB manifest limit would be exceeded.")
     deployment, service = yaml.safe_load_all(text)
     pod = deployment["spec"]["template"]["spec"]
-    image = f"{PACKAGE}@{digest}" if digest else f"{PACKAGE}:workflow"
+    image = f"{PACKAGE}@{digest}" if digest else f"{PACKAGE}:workflow-preview"
     if (
         deployment["kind"] != "Deployment"
         or service["kind"] != "Service"

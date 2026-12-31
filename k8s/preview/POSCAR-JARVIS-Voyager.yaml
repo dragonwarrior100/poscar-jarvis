@@ -22,7 +22,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: app
-          image: ghcr.io/dragonwarrior100/poscar-jarvis-preview:workflow
+          image: ghcr.io/dragonwarrior100/poscar-jarvis:workflow-preview
           imagePullPolicy: Always
           command: ["python", "-m", "uvicorn"]
           args: ["app.main:app", "--host", "0.0.0.0", "--port", "8888", "--workers", "1"]

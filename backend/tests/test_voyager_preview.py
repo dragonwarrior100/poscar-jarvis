@@ -31,7 +31,7 @@ def test_rolling_preview(preview: ModuleType) -> None:
     assert not pod["automountServiceAccountToken"]
     assert not pod.get("initContainers")
     (app,) = pod["containers"]
-    assert app["image"] == "ghcr.io/dragonwarrior100/poscar-jarvis-preview:workflow"
+    assert app["image"] == "ghcr.io/dragonwarrior100/poscar-jarvis:workflow-preview"
     assert app["imagePullPolicy"] == "Always"
     assert app["command"] == ["python", "-m", "uvicorn"]
     assert "8888" in app["args"]

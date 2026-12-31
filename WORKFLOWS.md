@@ -7,8 +7,8 @@
 In the repository root, use Python 3.12 and Node 20 or later. For a quick local preview with Docker, run the following.
 
 ```bash
-docker build -t poscar-jarvis:workflow .
-docker run --rm -e DEV_MOCK=1 -p 127.0.0.1:8000:8000 poscar-jarvis:workflow
+docker build -t poscar-jarvis:workflow-preview .
+docker run --rm -e DEV_MOCK=1 -p 127.0.0.1:8000:8000 poscar-jarvis:workflow-preview
 ```
 
 Open [localhost:8000](http://localhost:8000). The [development instructions](README.md#running-locally-development) also work without Docker.
@@ -20,7 +20,7 @@ Open [localhost:8000](http://localhost:8000). The [development instructions](REA
 
 ## Run the test version beside your existing app
 
-Use [POSCAR-JARVIS-Voyager.yaml](k8s/preview/POSCAR-JARVIS-Voyager.yaml). This small manifest has just a Deployment and a Service. GitHub Actions builds and tests the app from the `codex/materials-workflow` branch and publishes the image as `ghcr.io/dragonwarrior100/poscar-jarvis-preview:workflow`. Kubernetes pulls the image at startup. The YAML contains no app source, build steps, Git credentials or API key values. It stays under Voyager's 128 KB limit.
+Use [POSCAR-JARVIS-Voyager.yaml](k8s/preview/POSCAR-JARVIS-Voyager.yaml). This small manifest has just a Deployment and a Service. GitHub Actions builds and tests the app from the `codex/materials-workflow` branch and publishes the image as `ghcr.io/dragonwarrior100/poscar-jarvis:workflow-preview`. Kubernetes pulls the image at startup. The YAML contains no app source, build steps, Git credentials or API key values. It stays under Voyager's 128 KB limit.
 
 1. Connect to the ASU VPN. In Voyager, select the Kubernetes project and namespace that hold `materials-project-keys`, `s3-workspace` and, for automatic pre-relaxation, the `gaudi-studio-web` Service.
 2. Confirm the [preview image build](https://github.com/dragonwarrior100/poscar-jarvis/actions/workflows/voyager-preview.yml?query=branch%3Acodex%2Fmaterials-workflow) passed. In **YAML Manifest**, paste the entire file including the `---` separator. Use the project's existing registry access or uncomment `imagePullSecrets` and use your existing registry Secret name. Validate and deploy. The Deployment and Service are both named `poscar-jarvis-test`. The app requests CPU and memory only. Keep the Studio deployment separate.
@@ -38,12 +38,12 @@ The checks make short model requests for Builder, Planner and Research, embed te
 - **Missing keys** — Confirm the namespace and the `ASU_API_KEY` and `MP_API_KEY` entries of `materials-project-keys`. Restart the test pod after changing Secrets. Never paste values into the chat or manifest.
 - **S3 error** — Check the existing endpoint, bucket, access key ID and secret access key. This pilot falls back to memory if any of those are absent. S3 storage for individual builds does not persist Workflow runs.
 - **Studio unavailable** — Check the separate Studio Service on port 8888. Leave Gaudi on Skip to use manual ZIP transfer.
-- **ImagePullBackOff** — Check the pod events. If access was denied, grant your namespace read access to the private `poscar-jarvis-preview` package. Access to the production package alone may be insufficient. The registry Secret must be in the same namespace and use the `kubernetes.io/dockerconfigjson` type for `ghcr.io`. If needed, configure it through Voyager's secret manager with a GitHub username and a classic token limited to `read:packages` that can read this package. Use only the Secret's name in the YAML. See [GHCR authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) and [Kubernetes private image pulls](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/).
+- **ImagePullBackOff** — Check that the preview build published `workflow-preview` and that the pod references that tag.
 - **Cleanup** — Delete only the `poscar-jarvis-test` Deployment and Service. If you deployed the old bundled pilot, its `poscar-jarvis-test-<digest>-<part>` ConfigMaps are unused after the new pod starts. Preserve all Secrets, Studio, and the production app.
 
 ### Refresh the preview
 
-The [preview build](.github/workflows/voyager-preview.yml) runs on changes to app sources and build inputs on the workflow branch. It publishes the tested image under the full commit hash and the rolling `workflow` tag. It leaves production tags alone. After a successful build, export your ZIP and restart the test Deployment in Voyager. A running pod keeps its existing image until replaced. With kubectl the equivalent commands are
+The [preview build](.github/workflows/voyager-preview.yml) runs on changes to app sources and build inputs on the workflow branch. It publishes the tested image under the `workflow-preview` tag in the public package. It leaves production tags alone. After a successful build, export your ZIP and restart the test Deployment in Voyager. A running pod keeps its existing image until replaced. With kubectl the equivalent commands are
 
 ```bash
 kubectl -n YOUR_NAMESPACE rollout restart deployment/poscar-jarvis-test
