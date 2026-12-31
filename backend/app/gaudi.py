@@ -11,7 +11,7 @@ import re
 import time
 import zipfile
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import httpx
 import numpy as np
@@ -20,6 +20,11 @@ from pymatgen.core import Structure
 from app.campaign_structures import checked, flags, parse_poscar
 
 MAX_ZIP = 64 * 1024**2
+# Leave room for the original, final and selected POSCARs in a result.
+# Budget ~1 KiB per plan entry and ~2 KiB per results entry. Actual
+# download sizes depend on Studio and are still checked on receipt.
+_TARGET_BYTES = 20 * 1024**2
+_TARGET_CASES = 3_900
 SELECTED = {"relaxed", "low energy", "diversity"}
 
 
@@ -31,7 +36,7 @@ def service() -> str:
     )
 
 
-def files_for(cases: dict[str, dict], cell: str) -> dict[str, str]:
+def files_for(cases: Mapping[str, dict], cell: str) -> dict[str, str]:
     files = {}
     for cid, case in cases.items():
         files[f"{cid}/POSCAR"] = case["poscar"]
@@ -88,14 +93,88 @@ def _check_job(job: str) -> None:
         raise ValueError("Unexpected Studio run ID")
 
 
-def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> bytes:
-    """Submit at most once after acceptance. Never retry an ambiguous POST."""
-    data = {k: options[k] for k in ("mode", "cell", "model", "batch", "fmax", "keep")}
-    data.update(files=files_for(cases, options["cell"]), steps=1000, chips=1)
-    # Serialize once, even when Studio explicitly declines a busy HPU.
-    payload = json.dumps(
+def _encode(data: dict) -> bytes:
+    return json.dumps(
         data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).encode()
+
+
+def _payload(cases: Mapping[str, dict], options: dict) -> bytes:
+    data = {k: options[k] for k in ("mode", "cell", "model", "batch", "fmax", "keep")}
+    data.update(files=files_for(cases, options["cell"]), steps=1000, chips=1)
+    return _encode(data)
+
+
+def _screen_key(case: dict) -> tuple[str, str]:
+    # Every input already went through POSCAR validation. Use absolute
+    # populations, never a reduced formula or a user-supplied label. Group
+    # conservatively even if Studio may further split by cell or constraints.
+    rows = case["poscar"].strip().splitlines()
+    population: dict[str, int] = defaultdict(int)
+    for symbol, count in zip(rows[5].split(), rows[6].split(), strict=True):
+        population[symbol] += int(count)
+    return case["family"], "".join(f"{k}{v}" for k, v in sorted(population.items()))
+
+
+def submissions(
+    cases: Mapping[str, dict], options: dict, stop: Stop | None = None
+) -> list[list[str]]:
+    """Preflight ordered Studio uploads without retaining structures or sending jobs.
+
+    Never divide a potential comparison group across Studio shortlists, even
+    when its members were originally interleaved with other compositions.
+    """
+    screen = options["mode"] == "screen"
+    target = min(_TARGET_BYTES, MAX_ZIP)
+    # Each nonempty file map contributes its contents plus a comma, except
+    # the first. Count the real escaped UTF-8 bytes, as in run().
+    overhead = len(_payload({}, options)) - 1
+    used = overhead
+    chunks: list[list[str]] = []
+    groups: dict[tuple[str, str], tuple[list[str], int]] = {}
+
+    def append(ids: list[str], cost: int) -> None:
+        nonlocal used
+        if overhead + cost > MAX_ZIP:
+            if screen:
+                raise ValueError(
+                    "One screening family and composition exceeds Studio's 64 MiB "
+                    "upload limit. Use Pre-relax all or reduce that group's orderings."
+                )
+            raise ValueError("One input exceeds Studio's 64 MiB upload limit.")
+        if (
+            not chunks
+            or used + cost > target
+            or len(chunks[-1]) + len(ids) > _TARGET_CASES
+        ):
+            chunks.append([])
+            used = overhead
+        chunks[-1].extend(ids)
+        used += cost
+
+    for cid, case in cases.items():
+        if stop:
+            stop()
+        cost = len(_encode(files_for({cid: case}, options["cell"]))) - 1
+        if screen:
+            key = _screen_key(case)
+            ids, size = groups.get(key, ([], 0))
+            ids.append(cid)
+            groups[key] = ids, size + cost
+        else:
+            append([cid], cost)
+    for ids, size in groups.values():
+        if stop:
+            stop()
+        append(ids, size)
+    # Preserve the exact file order of an unsplit request.
+    return [list(cases)] if len(chunks) == 1 else chunks
+
+
+def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> bytes:
+    """Submit at most once after acceptance. Never retry an ambiguous POST."""
+    # Serialize once, even when Studio explicitly declines a busy HPU.
+    payload = _payload(cases, options)
     if len(payload) > MAX_ZIP:
         raise ValueError("Batch exceeds Studio's 64 MiB upload limit, split the run.")
     with _client() as client:
@@ -129,7 +208,7 @@ def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> by
             _wait(delay, stop)
             delay = min(delay * 2, 30)
         job = response.raise_for_status().json()["id"]
-        del payload, data, response
+        del payload, response
         _check_job(job)
         notify("Gaudi · starting", job)
         return _monitor(client, job, notify, stop, len(cases), options["fmax"])

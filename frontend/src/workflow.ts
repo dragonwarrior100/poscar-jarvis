@@ -139,9 +139,17 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res.status === 204 ? undefined as T : res.json();
 }
 
-async function readRun(id: string, signal: AbortSignal): Promise<Run> {
+async function readRun(id: string, signal: AbortSignal, rows: Row[]): Promise<Run> {
   try {
-    return await request<Run>(API + '/status?uid=' + encodeURIComponent(id), {signal});
+    const suffix = rows.length >= 1000 ? '&append_after=' + rows.length : '';
+    const {case_offset, ...data} = await request<Run & {case_offset?: number}>(
+      API + '/status?uid=' + encodeURIComponent(id) + suffix, {signal});
+    if (case_offset !== undefined) {
+      if (case_offset !== rows.length || data.id !== id || !Array.isArray(data.cases))
+        return request<Run>(path(id), {signal});
+      data.cases = data.cases.length ? rows.concat(data.cases) : rows;
+    }
+    return data;
   } catch (err) {
     // Older servers only expose the path route. A proxy 404 is not proof of a lost run.
     if (!(err instanceof WorkflowHttpError) || ![404, 422].includes(err.status) || err.message === 'Run or candidate not found') throw err;
@@ -310,11 +318,14 @@ export function useWorkflow(
     const ac = new AbortController();
     let timer = 0;
     let previousUpdate: number | undefined;
+    // Scoped to this poll loop. A reload or run switch requests a full snapshot.
+    let rows: Row[] = [];
     async function poll() {
       try {
-        const data = await readRun(id, ac.signal);
+        const data = await readRun(id, ac.signal, rows);
         if (ac.signal.aborted) return;
         if (data.id !== id || !Array.isArray(data.cases)) throw new Error('Invalid workflow status response');
+        rows = data.cases;
         setArchived(false);
         setMissing(false);
         setRun(data);

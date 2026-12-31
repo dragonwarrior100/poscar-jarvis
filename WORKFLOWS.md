@@ -65,7 +65,7 @@ The supplied [manifest](k8s/deployment.yaml) expects one application replica and
 | --- | --- |
 | `ASU_API_KEY`, `VOYAGER_BASE_URL` | Server-side Voyager credentials and OpenAI-compatible base URL. |
 | `VOYAGER_MODEL` | Existing Builder model, currently `glm-5-3`. |
-| `WORKFLOW_PLANNER` | `kimi-k3-1-pro` selects materials tools for requests that need a model. |
+| `WORKFLOW_PLANNER` | `kimi-k3-1-pro` selects materials tools for live natural-language workflow requests. |
 | `WORKFLOW_RESEARCH` | `deepseek-v4-1-flash` summarizes retrieved evidence. |
 | `WORKFLOW_EMBEDDING` | `qwen3-embedding-8b` reranks papers. Use `off` for lexical ranking. |
 | `MP_API_KEY`, S3 configuration | Existing Materials Project lookup and single-build storage. |
@@ -112,7 +112,7 @@ Start with a prompt, select the current Builder structure, or add POSCARs indivi
 
 ### Run a bulk alloy sweep
 
-Open a new Workflow without attachments or a selected Builder parent. Set **Gaudi MLIP** to **Skip** and turn off **Literature review** for a local test. Click **FeNiZnCr · 2×2×2 FCC · 19,635 requested cases** to fill the editable prompt.
+Open a new Workflow without attachments or a selected Builder parent. Set **Gaudi MLIP** to **Skip** and turn off **Literature review** to test generation alone. Click **FeNiZnCr · 2×2×2 FCC · 19,635 requested cases** to fill the editable prompt.
 
 > build a 2x2x2 Ni FCC base structure then replace with FeNiZnCr for all compositions and do 3 arrangements per composition
 
@@ -129,11 +129,13 @@ JARVIS checks every candidate and parses each generated POSCAR back into a struc
 - For Studio jobs, the original file stays available for recovery. Bulk preflight parses each input once. On import, JARVIS checks the returned geometry, constraints and selection. It reuses the input parse only when the returned POSCAR is identical. Screening groups still come from the original inputs.
 - These changes affect preparation, import and export. They leave the MLIP force target, step count and VASP settings unchanged.
 
-This shortcut works without Voyager or Materials Project for simple bulk FCC sweeps with two to four elements and up to 128 sites. Python expands the grid as it builds. The case list shows 50 rows per page and searches across generated cases. The entire grid runs as one workflow. Allow enough memory, disk space and time for the results and ZIP.
+In a live Workflow, Voyager interprets the request and returns a short recipe. In offline demo mode a narrower parser handles simple FCC grids. A live run requires access to the configured model. Explicit file passthrough, repeating a saved plan and reusing Studio results can skip the model. Python expands the grid as it builds. The case list shows 50 rows per page and searches across generated cases. The entire grid runs as one workflow. Allow enough memory, disk space and time for the results and ZIP.
 
 ### How Workflow uses tools
 
-Open **Run → Tool activity** to follow the local planner, tool checks, retries and export. Expand earlier entries to see how the run started. For requests outside the local shortcuts, Voyager can choose several tools in one turn, inspect measured results, then change or finish the plan.
+Open **Run → Tool activity** to follow the planner, tool checks, retries and export. Expand earlier entries to see how the run started. Voyager can choose several tools in one turn, inspect measured results, then change or finish the plan.
+
+For example, on the same 32-site parent, asking for every Fe/Ni/Zn/Cr/Co composition with two arrangements each requests 58,905 compositions and 117,810 attempts. Five pure endpoints have only one ordering. Inspect the measured count before using the results. The planner can retry if it drops explicit elements, repeats or replica counts from a recognized full grid. The app keeps large case records on disk and sends new rows to the browser during the build. The completed ZIP and browser copy still need space proportional to the number of cases.
 
 1. **Choose a parent.** Use a Materials Project ID or search for a phase, select a prototype, construct a surface with ASE, match layers or reuse a previous series.
 2. **Measure and check.** Python uses ASE and pymatgen to apply operations in order, count eligible sites and check that fractions give whole atoms. For model-planned batches it tests each adsorption alternative on the first ordering. A failed tool turn rolls back to the last good draft. The planner can repair the request or ask for clarification.
@@ -143,7 +145,7 @@ Voyager may see the prompt, previous plan summary, Builder recipe, file names, p
 
 ### Build a matched interface
 
-In a new Builder chat or Workflow run, click **WS₂ on O-terminated quartz · 99 atoms** and press Enter. For a local test leave Gaudi on Skip and turn off literature review. This example uses the bundled crystal data and pymatgen without calling a model or Materials Project.
+In a new Builder chat or Workflow run, click **WS₂ on O-terminated quartz · 99 atoms** and press Enter. For a geometry test leave Gaudi on Skip and turn off literature review. Builder and the offline demo can use the bundled crystal data directly. In live Workflow, Voyager plans the stack and pymatgen checks the resulting geometry.
 
 The example puts a 3×3 WS₂ monolayer on a 2×2 α-quartz (001) slab two oriented unit cells thick. Both materials can strain by up to 3%. The resulting 99-atom geometry has about −1.46% in-plane strain in quartz and +1.51% in WS₂. The exported cell contains 24 Si, 48 O, 9 W and 18 S atoms. Both exposed quartz planes contain four O atoms each. The 3.3 Å plane gap, 20 Å vacuum, unpassivated cleavage and lateral alignment are starting assumptions. Inspect the termination, relax the atoms and test slab thickness and vacuum convergence before using energies.
 
@@ -155,7 +157,7 @@ The example puts a 3×3 WS₂ monolayer on a 2×2 α-quartz (001) slab two orien
 
 ### Troubleshoot planning
 
-If the run stops at zero cases, check **Run → Tool activity** and **Run notes**. A timeout here can occur while interpreting the prompt or checking a parent. The planner has 90 seconds, up to five turns and up to two validation retries. A request already sent upstream may still finish. Temporary service errors, timeouts or empty responses can trigger one fallback to the Builder model per attempt. For HTTP 401 or 403, check Voyager access and the deployment Secret. **Edit request** opens a fresh draft. Reattach files and reselect Gaudi if needed.
+If the run stops at zero cases, check **Run → Tool activity** and **Run notes**. A timeout here can occur while interpreting the prompt or checking a parent. The planner allows up to five turns and two validation retries. A 90-second inactivity timer resets on each tool or model progress event. There is no shared 90-second deadline for the whole conversation. The model can put a valid output block next to its build intent or inside it. Conflicting settings must be corrected. Free-text assumptions can exceed the 120-character label limit. For other schema errors JARVIS sends the failing field and accepted argument names back to the model. A request already sent upstream may still finish. Temporary service errors, timeouts or empty responses can trigger one fallback to the Builder model per attempt. For HTTP 401 or 403, check Voyager access and the deployment Secret. **Edit request** opens a fresh draft. Reattach files and reselect Gaudi if needed.
 
 ### Try a catalyst or defect study
 
@@ -183,7 +185,8 @@ The limits of 2,000 sites per case and 32 MiB of uploaded POSCAR text per run st
 - **Pre-relax all** retains every valid converged Studio result. **Screen** uses Studio's within-group shortlist, including any diversity selections. Keep is a per-group low-energy target. Studio may add a diverse structure. Use separate families for competing controls that must survive. The simple unchanged-upload path uses one family, with additional grouping by Studio. For mandatory controls, use **Pre-relax all** or separate runs.
 - Choose a model that covers the chemistry. Fixed cells are the default. Cell relaxation requires unconstrained bulk input. Studio runs one HPU with up to 1,000 FIRE steps. Local cancel stops subsequent processing and polling. Check the Studio job ID for already launched work. JARVIS has no elapsed time limit for waiting on a busy HPU or following an accepted job. The former `GAUDI_TIMEOUT_SECONDS` setting is ignored. Studio and cluster policies still apply.
 - Studio can explicitly report that the HPU is busy. JARVIS waits longer between submission attempts, up to 30 seconds. An interrupted or ambiguous submission is never automatically repeated. JARVIS retries temporary connection errors on status checks and downloads, with up to 30 seconds between attempts. Individual network operations still have a 50-second timeout. **Cancel** stops local retries.
-- The Studio request and downloaded ZIP each have a 64 MiB transfer limit. The importer checks for duplicate names and limits expanded data to 256 MiB, plan metadata to 4 MB and results metadata to 8 MB. The number of allowed ZIP entries scales with submitted cases. A successful local export does not establish that a whole sweep fits one Studio run.
+- The Studio request and downloaded ZIP each have a 64 MiB transfer limit. The importer checks for duplicate names and limits expanded data to 256 MiB, plan metadata to 4 MB and results metadata to 8 MB. The number of allowed ZIP entries scales with submitted cases. For automatic Gaudi jobs the app splits large runs into sequential submissions. Each targets at most 20 MiB of inputs and 3,900 cases to leave space for results. Screen mode keeps all members of each family and composition together, even if they exceed those targets. A single indivisible group still needs to fit the transfer limits. Exact result sizes are unknown until download.
+- Batch numbers appear in Tool activity. Verified batches can still be exported if a later one fails. After a restart JARVIS can recheck earlier downloads and reconnect to a known accepted job. Recovery never sends new submissions. Check remaining inputs and Studio job IDs before starting another run. Manual ZIP import still expects one archive covering the requested run.
 - A failed Studio transfer leaves the validated originals available and withholds unverified VASP starts. Nonconverged or chemically flagged cases are held for review. Check for reconstruction and compare representative cases with DFT. MLIP energies are only comparable inside a compatible group. Never rank different compositions by total energy or infer activity from a screening rank.
 - For a completed Studio run, **Settings → VASP settings → Reuse Studio results** reapplies the VASP settings and script profiles to the validated selection without a planner or HPU call. This keeps the original seed and geometries. Use **Revise** for structural changes.
 - Literature retrieval runs alongside Studio. Up to four public OpenAlex searches use formulas, elements and fixed scientific terms. Disable literature review for confidential compositions. The review selects up to six papers and can inspect up to three available methods texts with a key. The embedding endpoint sees topic and bibliographic text. The research model sees excerpts and topic context. Verified excerpts and citation IDs support the review. Read the linked papers before relying on an interpretation. The search is a focused screen and may miss systems in heterogeneous batches.

@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 import zipfile
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from functools import lru_cache
@@ -112,7 +113,46 @@ def _load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf8"))
 
 
-def _queries(cases: dict[str, dict], plan: Plan) -> list[str]:
+# A switch in storage strategy, never a limit on the number of structures.
+DISK_CASES = 20_000
+
+
+class _CaseIndex(MutableMapping[str, dict]):
+    """Index committed case files in insertion order, leaving the heavy data on disk."""
+
+    def __init__(self, folder: Path, *, original: bool):
+        self.folder = folder
+        self.original = original
+        self.ids: dict[str, None] = {}
+
+    def __getitem__(self, key: str) -> dict:
+        if key not in self.ids:
+            raise KeyError(key)
+        data = _load(self.folder / (key + ".json"))
+        if self.original:
+            data["poscar"] = data.pop("original")
+            for name in ("mlip", "stage", "vasp"):
+                data.pop(name, None)
+        return data
+
+    def __setitem__(self, key: str, value: dict) -> None:
+        # Writers atomically save first so that a failed write never enters the index.
+        self.ids[key] = None
+
+    def __delitem__(self, key: str) -> None:
+        del self.ids[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.ids
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.ids)
+
+
+def _queries(cases: Mapping[str, dict], plan: Plan) -> list[str]:
     """Public search contains only element symbols, formulas and fixed terms."""
     by_system = {}
     for case in cases.values():
@@ -148,7 +188,17 @@ def _message(exc: Exception) -> str:
     return f"{type(exc).__name__}. Check configured services and input files."
 
 
-def _bundle(folder: Path, state: dict, details: dict, files: dict) -> None:
+def _studio_files(cases: Mapping[str, dict], cell: str) -> Iterator[tuple[str, str]]:
+    for cid, case in cases.items():
+        yield from gaudi.files_for({cid: case}, cell).items()
+
+
+def _bundle(
+    folder: Path,
+    state: dict,
+    details: Mapping[str, dict],
+    files: Iterable[tuple[str, str]],
+) -> None:
     """Write separate trees for Studio, all geometries and selected VASP starts."""
     index = io.StringIO()
     columns = [
@@ -213,7 +263,7 @@ def _bundle(folder: Path, state: dict, details: dict, files: dict) -> None:
             codec = zipfile.ZIP_STORED if len(text) <= 64 else zipfile.ZIP_DEFLATED
             z.writestr(path, text, compress_type=codec)
 
-        for name, value in files.items():
+        for name, value in files:
             small_file("studio/" + name, value)
         last_deck = None
         recommendation = ""
@@ -280,12 +330,20 @@ class Campaign:
         self.lock = lock or FileLock(folder / "worker.lock", thread_local=False)
         self.req = request
         self.state = state
-        self.details: dict[str, dict] = {}
-        self.cases: dict[str, dict] = {}
+        self.details: MutableMapping[str, dict] = {}
+        self.cases: MutableMapping[str, dict] = {}
+        self.staged_count = 0
+        self.missing_script = False
+        self.missing_enmax = False
         self.partial = False
         self.source_cache: dict = {}
         self.next_progress = 0.0
         self.grid_decks: dict[tuple[str, ...], dict] | None = None
+
+    def choose_storage(self, total: int) -> None:
+        if total >= DISK_CASES:
+            self.cases = _CaseIndex(self.folder, original=True)
+            self.details = _CaseIndex(self.folder, original=False)
 
     def activity(self, tool: str, detail: str, status: str = "ok") -> None:
         """Only the campaign worker mutates the public log, never a late model reply."""
@@ -301,7 +359,7 @@ class Campaign:
         now = time.monotonic()
         if done == 1 or done == self.state["total"] or now >= self.next_progress:
             self.checkpoint(done=done)
-            self.next_progress = now + 1.0
+            self.next_progress = time.monotonic() + min(8.0, max(1.0, done / 12000))
 
     def checkpoint(self, **updates: object) -> None:
         self.state.update(updates)
@@ -396,12 +454,16 @@ class Campaign:
                 row.update(status="review", error=_message(exc))
         _save(self.folder / (cid + ".json"), detail)
         self.details[cid] = detail
+        if detail["stage"]:
+            self.staged_count += 1
+            self.missing_script |= not bool(deck["script"])
+            self.missing_enmax |= bool(deck["missing_enmax"])
 
     def make_plan(
         self, parent: dict, prior: Plan | None, prior_text: str | None
     ) -> Plan:
         req = self.req
-        if not req.base and not req.inputs:
+        if self.state["mock"] and not req.base and not req.inputs:
             result = alloy_sweep.resolve(req.text, parent, compact=True)
             if result:
                 plan, context = result
@@ -414,12 +476,16 @@ class Campaign:
                     )
                 return plan
         start = time.monotonic()
+        # Bound stalls, not the sum of successful tool turns and repairs.
+        progress_at = start
         events: SimpleQueue[tuple[str, str, str]] = SimpleQueue()
 
         def drain() -> None:
+            nonlocal progress_at
             while True:
                 try:
                     self.activity(*events.get_nowait())
+                    progress_at = time.monotonic()
                 except Empty:
                     return
 
@@ -442,16 +508,18 @@ class Campaign:
         try:
             while not future.done():
                 self.stop()
-                elapsed = time.monotonic() - start
-                if elapsed >= PLAN_TIMEOUT:
-                    raise TimeoutError(
-                        "The planner did not return a plan in time. No Gaudi job was started. "
-                        "Try a smaller explicit composition grid or upload POSCARs."
-                    )
                 drain()
+                now = time.monotonic()
+                elapsed = now - start
+                remaining = PLAN_TIMEOUT - (now - progress_at)
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "The planner did not return another response in time. Check tool "
+                        "activity and the Planner connection. No Gaudi job was started."
+                    )
                 self.checkpoint(stage=f"Planning the sweep · {int(elapsed)} s")
                 try:
-                    future.result(timeout=min(0.5, PLAN_TIMEOUT - elapsed))
+                    future.result(timeout=min(0.5, remaining))
                 except TimeoutError:
                     continue
             plan = future.result()
@@ -465,6 +533,7 @@ class Campaign:
     def build(self, plan: Plan) -> None:
         req = self.req
         total = sum(spec.count() for spec in plan.series)
+        self.choose_storage(total)
         candidates = structures.expand(plan, self.state["seed"])
         if req.mode == "off" and all(s.grid and s.upload is None for s in plan.series):
             self.grid_decks = {}
@@ -481,6 +550,9 @@ class Campaign:
         self.activity(
             "Build structures", f"Generating and validating {total:,} cases", "running"
         )
+        # During generation previously published rows are immutable. The UI can
+        # ask for only the new ones while polling a large run or watching Studio.
+        self.state["append_only"] = True
         self.checkpoint(stage=stage, total=total, cases=rows)
         seen = {}
         for i, item in enumerate(candidates, 1):
@@ -548,7 +620,7 @@ class Campaign:
                 "No structures passed validation. Inspect each case and revise the request."
             )
 
-    def collect(self, resume_job: str | None = None) -> dict:
+    def collect(self, resume_job: str | None = None) -> Mapping[str, dict]:
         req = self.req
 
         def notify(stage: str, job: str | None) -> None:
@@ -592,9 +664,26 @@ class Campaign:
                 "Studio ZIP imported. Mode, model and force threshold reflect the archived run."
             )
         else:
+            manifest = self.folder / "studio-parts.json"
             if resume_job is None:
+                parts = (
+                    gaudi.submissions(
+                        self.cases,
+                        req.model_dump(
+                            include={"mode", "cell", "model", "batch", "fmax", "keep"}
+                        ),
+                        self.stop,
+                    )
+                    if len(self.cases) > 1
+                    else []
+                )
+                if len(parts) > 1:
+                    _save(manifest, {"parts": parts})
+                    return self.collect_parts(parts, None)
                 blob = gaudi.run(self.cases, self.state, notify, self.stop)
             else:
+                if self.state.get("studio_part"):
+                    return self.collect_parts(_load(manifest)["parts"], resume_job)
                 blob = gaudi.resume(
                     resume_job,
                     notify,
@@ -607,6 +696,115 @@ class Campaign:
             results, meta = gaudi.read_results(blob, self.cases, self.state)
         self.state["studio"] = meta
         return results
+
+    def collect_parts(
+        self, parts: list[list[str]], resume_job: str | None
+    ) -> Mapping[str, dict]:
+        """Run bounded Studio submissions serially. Never replay a POST on recovery."""
+        if sum(map(len, parts)) != len(self.cases) or {
+            k for p in parts for k in p
+        } != set(self.cases):
+            raise ValueError("Studio batches do not match the validated input list.")
+        folder = self.folder / "studio-results"
+        folder.mkdir(exist_ok=True)
+        output = _CaseIndex(folder, original=False)
+        current = self.state.get("studio_part", 0) if resume_job else 0
+        jobs = self.state.setdefault("studio_jobs", [])
+        if resume_job and not (
+            1 <= current <= len(parts)
+            and len(jobs) == current
+            and jobs[-1] == resume_job
+        ):
+            raise ValueError(
+                "Inconsistent Studio batch history. Check the accepted run ID."
+            )
+        meta = None
+        for number, ids in enumerate(parts, 1):
+            self.stop()
+            prefix = f"Gaudi · batch {number}/{len(parts)}"
+            if resume_job and number > current:
+                self.partial = True
+                self.note(
+                    "Recovered accepted Studio jobs. Remaining batches were never submitted and require a new run."
+                )
+                break
+            batch = {cid: self.cases[cid] for cid in ids}
+            archive = folder / f"part-{number}.zip"
+
+            def report(
+                stage: str, job: str | None, prefix: str = prefix, number: int = number
+            ) -> None:
+                label = f"{prefix} · {stage.removeprefix('Gaudi · ')}"
+                if job and len(jobs) < number:
+                    jobs.append(job)
+                accepted = jobs[number - 1] if len(jobs) >= number else None
+                if (
+                    self.state.get("stage") != label
+                    or self.state.get("gaudi_id") != accepted
+                ):
+                    self.activity("Gaudi Studio", label, "running")
+                    self.checkpoint(stage=label, studio_part=number, gaudi_id=accepted)
+
+            try:
+                if resume_job and number < current:
+                    # Revalidate previously downloaded parts against the exact input bytes.
+                    blob = archive.read_bytes()
+                elif resume_job:
+                    report("Reconnecting to Studio", resume_job)
+                    blob = gaudi.resume(
+                        resume_job,
+                        report,
+                        self.stop,
+                        total=len(ids),
+                        target=self.req.fmax,
+                    )
+                else:
+                    report("Preparing inputs", None)
+                    blob = gaudi.run(batch, self.state, report, self.stop)
+                self.stop()
+                if len(jobs) < number:
+                    raise ValueError("Studio did not identify the accepted batch")
+                if number >= current:
+                    report("Checking Studio results", jobs[number - 1])
+                rows, info = gaudi.read_results(blob, batch, self.state)
+                if meta is None:
+                    meta = info
+                elif any(
+                    info[k] != meta[k]
+                    for k in ("options", "model", "digest", "libraries")
+                ):
+                    raise ValueError(
+                        "Studio model, settings or libraries changed between batches"
+                    )
+                if number >= current:
+                    tmp = archive.with_suffix(".tmp")
+                    tmp.write_bytes(blob)
+                    tmp.replace(archive)
+                for cid, record in rows.items():
+                    record["studio_job"] = jobs[number - 1]
+                    if "group" in record:
+                        record["group"] = f"{number}/{record['group']}"
+                    _save(folder / (cid + ".json"), record)
+                for cid in rows:
+                    output[cid] = rows[cid]
+                del rows, blob
+            except Cancelled:
+                raise
+            except Exception as exc:
+                if not output:
+                    raise
+                self.partial = True
+                self.note(
+                    f"Stopped at Studio batch {number}/{len(parts)}. Only previous verified results are eligible for VASP. "
+                    + _message(exc)
+                )
+                self.activity(
+                    "Gaudi Studio", f"Batch {number}/{len(parts)} failed", "error"
+                )
+                break
+        if meta and output:
+            self.state["studio"] = {**meta, "jobs": list(jobs)}
+        return output
 
     def process(self) -> None:
         req = self.req
@@ -651,10 +849,16 @@ class Campaign:
                 status="clarify", question=plan.question, stage="Clarification needed"
             )
             return
-        cached = {}
+        cached: MutableMapping[str, dict] = {}
         if imported or req.restage:
+            self.choose_storage(parent["total"])
+            if req.restage and parent["total"] >= DISK_CASES:
+                scratch = self.folder / "studio-results"
+                scratch.mkdir(exist_ok=True)
+                cached = _CaseIndex(scratch, original=False)
             self.state.update(cases=[], done=0, total=parent["total"])
             for old in parent["cases"]:
+                self.stop()
                 row = {
                     key: old[key]
                     for key in (
@@ -672,19 +876,22 @@ class Campaign:
                 if "formula" in row:
                     original = _load(ROOT / req.parent_id / (row["id"] + ".json"))
                     previous_result = original.pop("mlip", None)
-                    if req.restage:
-                        if not previous_result:
-                            raise ValueError("Previous Studio record is incomplete")
-                        cached[row["id"]] = {
+                    if req.restage and previous_result:
+                        saved = {
                             **previous_result,
                             "poscar": original["poscar"],
                             "checks": original["checks"],
                         }
+                        if isinstance(cached, _CaseIndex):
+                            _save(cached.folder / (row["id"] + ".json"), saved)
+                        cached[row["id"]] = saved
+                    elif req.restage and old.get("selection") != "awaiting Studio":
+                        raise ValueError("Previous Studio record is incomplete")
                     original["poscar"] = original["original"]
-                    self.cases[row["id"]] = original
                     original.update(vasp=None, stage=False)
-                    self.details[row["id"]] = original
                     _save(self.folder / (row["id"] + ".json"), original)
+                    self.cases[row["id"]] = original
+                    self.details[row["id"]] = original
                     row.update(status="built")
                     row.pop("selection", None)
                     row.pop("error", None)
@@ -728,6 +935,7 @@ class Campaign:
         """Recover only a known submission. Never invoke planners or dispatch again."""
         self.stop()
         self.activity("Gaudi Studio", "Reconnecting to Studio", "running")
+        self.choose_storage(self.state["total"])
         self.checkpoint(stage="Gaudi · reconnecting")
         for row in self.state["cases"]:
             self.stop()
@@ -757,7 +965,9 @@ class Campaign:
             self.note(message)
         self.stage(self.studio(resume_job=job), advanced=True)
 
-    def studio(self, *, imported: bool = False, resume_job: str | None = None) -> dict:
+    def studio(
+        self, *, imported: bool = False, resume_job: str | None = None
+    ) -> Mapping[str, dict]:
         if resume_job is None:
             action = (
                 "Checking imported results"
@@ -786,27 +996,33 @@ class Campaign:
             return {}
 
     def stage(
-        self, results: dict, *, advanced: bool, study: Future | None = None
+        self,
+        results: Mapping[str, dict],
+        *,
+        advanced: bool,
+        study: Future | None = None,
     ) -> None:
-        files = gaudi.files_for(self.cases, self.req.cell)
+        files = _studio_files(self.cases, self.req.cell)
         self.activity(
             "Prepare VASP", "Checking inputs and matching Slurm profiles", "running"
         )
+        self.state.pop("append_only", None)
         if advanced:
             self.checkpoint(stage="Preparing VASP inputs", done=0)
             for i, row in enumerate(self.state["cases"], 1):
                 self.stop()
                 cid = row["id"]
                 if cid in self.cases:
-                    if not results:
+                    if cid not in results:
+                        self.partial = True
                         row.update(status="review", selection="awaiting Studio")
                     else:
                         self.update(row, self.cases[cid], results.get(cid))
                 self.progress(i)
-        ready = [d for d in self.details.values() if d.get("stage")]
+        ready = self.staged_count
         self.activity(
             "Prepare VASP",
-            f"{len(ready):,} starts prepared"
+            f"{ready:,} starts prepared"
             if ready
             else "No starts staged. See run notes and cases.",
             "ok" if ready else "error",
@@ -837,11 +1053,11 @@ class Campaign:
             if not self.state["papers"] and not self.state["mock"]:
                 self.partial = True
         self.stop()
-        if any(not d["vasp"]["script"] for d in ready):
+        if self.missing_script:
             self.note(
                 "Some cases have no matching Slurm profile. Add a trusted script and matching bounds."
             )
-        if any(d["vasp"]["missing_enmax"] for d in ready):
+        if self.missing_enmax:
             self.note(
                 "Provisional cutoff. Check the actual PAW ENMAX values on the cluster."
             )
@@ -851,13 +1067,13 @@ class Campaign:
             )
         self.activity("Export ZIP", "Packaging structures and settings", "running")
         self.checkpoint(
-            stage="Packaging results", done=self.state["total"], staged=len(ready)
+            stage="Packaging results", done=self.state["total"], staged=ready
         )
         # Store the completed log in the ZIP. Publish it to the UI only after
         # the archive is committed, keeping the running entry on failure.
         terminal = {
             "status": "partial" if self.partial else "complete",
-            "stage": f"{len(ready)} VASP starts prepared",
+            "stage": f"{ready} VASP starts prepared",
             "tool_activity": [
                 *self.state["tool_activity"][:-1],
                 {"tool": "Export ZIP", "status": "ok", "detail": "Archive ready"},
@@ -1004,8 +1220,24 @@ def _can_resume(folder: Path, state: dict) -> bool:
     )
 
 
-@router.get("/{uid}")
 @router.get("/status")
+def progress_snapshot(uid: ID, append_after: Annotated[int, Field(ge=0)] = 0) -> dict:
+    """An optional delta for one run. Older clients always get a full snapshot."""
+    state = status(uid)
+    if (
+        state["status"] == "running"
+        and state.get("append_only")
+        and 0 < append_after <= len(state["cases"])
+    ):
+        state = {
+            **state,
+            "cases": state["cases"][append_after:],
+            "case_offset": append_after,
+        }
+    return state
+
+
+@router.get("/{uid}")
 def status(uid: ID) -> dict:
     folder = ROOT / uid
     path = folder / "status.json"

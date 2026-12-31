@@ -57,6 +57,10 @@ def ask_json(
                 raise
             if abandoned and abandoned.is_set():
                 raise TimeoutError("Planning was cancelled") from exc
+            session = getattr(abandoned, "material_session", None)
+            if session is not None:
+                session.report("Planner", f"Retrying with {llm.VOYAGER_MODEL}", "retry")
+                session.report("Planner", "Waiting for the backup model", "running")
             raw = request(llm.VOYAGER_MODEL)
     else:
         raw = llm._chat_completion(
@@ -338,7 +342,13 @@ def plan(
             "use as is",
         }:
             return previous or _one_build(current)
-        local = interface_requests.local_intent(text, current)
+        # A live campaign runs the full tool loop for natural language,
+        # including requests recognized by the offline demonstration.
+        local = (
+            interface_requests.local_intent(text, current)
+            if mock or not getattr(abandoned, "material_session", None)
+            else None
+        )
         if local:
             if not previous:
                 result = _one_build(local)
