@@ -17,6 +17,32 @@ families:
 - bi2o2x
 - janus
 - functionalized
+- bulk_spacegroup
+
+# Bulk entries are separate so the layer picker never offers a 3D crystal.
+# Lattice parameters are a, b, c (Å), alpha, beta, gamma (degrees).
+# Asymmetric sites are [element, fractional x, y, z] in the cited setting.
+bulk_entries:
+- id: alpha-quartz
+  aliases: [α-quartz, low quartz, quartz alpha, quartz α, alpha quartz SiO2, SiO2 alpha quartz, α-quartz SiO2, SiO2 α-quartz]
+  family: bulk_spacegroup
+  phase: alpha
+  phase_aliases: [α]
+  formula: SiO2
+  formula_units: 3
+  spacegroup: 154
+  symbol: P3_221
+  source: experimental
+  citation: K. Kihara, European Journal of Mineralogy 2 (1990), 63–77. X-ray refinement at 298 K, AMCSD 6362, https://larixite.seescience.org/cifs/6362
+  lattice: [4.9137, 4.9137, 5.4047, 90, 90, 120]
+  # The CIF uses Si at z=0. Apply −1/3 to both sites for the standard
+  # P3_221 setting (Si at 2/3) used by pymatgen. See also the origin offset
+  # at https://som.web.cmu.edu/structures/S097-alpha-quartz.html
+  origin_shift: [0, 0, -0.3333333333333333]
+  asymmetric_unit:
+  - [Si, 0.4697, 0, 0]
+  - [O, 0.4133, 0.2672, 0.1188]
+
 entries:
 - id: MoS2
   family: mx2

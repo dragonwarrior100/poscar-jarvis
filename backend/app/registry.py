@@ -9,7 +9,8 @@ Public surface (multiple aliases are provided because the task-level tests
 and the builder integration use different names):
 
 * ``get_entry(name)`` / ``lookup`` / ``resolve_entry`` -> registry dict or None
-* ``list_entries()`` / ``all_entries`` -> list of entry ids
+* ``list_entries()`` / ``all_entries`` -> monolayer ids
+* ``list_bulk_entries()`` -> bulk ids, ``is_bulk(name)`` accepts ids and aliases
 * ``build(name, ...)`` / ``build_entry`` / ``build_from_registry`` / ``get_structure``
       -> pymatgen Structure
 * ``resolve_registry(source, cell)`` -> (Structure, mp_id, assumptions) for builder
@@ -23,13 +24,14 @@ from __future__ import annotations
 
 import logging
 import math
+import unicodedata
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 import yaml
-from pymatgen.core import Lattice, Structure
+from pymatgen.core import Composition, Lattice, Structure
 
-from app import geom, prototypes
+from app import prototypes
 from app.intent import Source
 
 log = logging.getLogger(__name__)
@@ -44,22 +46,25 @@ def _load() -> dict[str, Any]:
 
 _DATA = _load()
 _ENTRIES_LIST: list[dict[str, Any]] = list(_DATA.get("entries", []))
+_BULK_LIST: list[dict[str, Any]] = list(_DATA.get("bulk_entries", []))
 _BOND_LENGTHS: dict[str, float] = dict(_DATA.get("bond_lengths", {}))
 _VACUUM_DEFAULT: float = float(_DATA.get("vacuum_default", 15.0))
 
 
 def _norm(name: Any) -> str:
-    return "".join(str(name).lower().split()).replace("_", "").replace("-", "")
+    # Normalize subscripted formulae and typographic hyphens in pasted material names.
+    text = unicodedata.normalize("NFKC", str(name)).lower()
+    return "".join(text.split()).replace("_", "").replace("-", "").replace("‐", "")
 
 
 _ENTRIES_BY_NORM: dict[str, dict[str, Any]] = {}
-for _e in _ENTRIES_LIST:
-    _ENTRIES_BY_NORM[_norm(_e["id"])] = _e
-    for _al in _e.get("aliases", []) or []:
-        _ENTRIES_BY_NORM[_norm(_al)] = _e
+for _e in [*_ENTRIES_LIST, *_BULK_LIST]:
+    for _al in [_e["id"], *(_e.get("aliases") or [])]:
+        if _ENTRIES_BY_NORM.setdefault(_norm(_al), _e) is not _e:
+            raise ValueError(f"Ambiguous material registry alias {_al!r}")
 
 
-def get_entry(name: Any) -> Optional[dict[str, Any]]:
+def get_entry(name: Any) -> dict[str, Any] | None:
     """Return the registry entry for ``name`` (case/separator insensitive) or None."""
     if name is None:
         return None
@@ -76,6 +81,16 @@ def list_entries() -> list[str]:
     return [e["id"] for e in _ENTRIES_LIST]
 
 
+def list_bulk_entries() -> list[str]:
+    """Local 3D crystal IDs for bulk and substrate source selection."""
+    return [e["id"] for e in _BULK_LIST]
+
+
+def is_bulk(name: str) -> bool:
+    entry = get_entry(name)
+    return bool(entry and entry["family"] == "bulk_spacegroup")
+
+
 all_entries = list_entries
 entry_ids = list_entries
 
@@ -89,15 +104,19 @@ def _covalent_radius(symbol: str) -> float:
         from pymatgen.core.periodic_table import Element
 
         return float(Element(symbol).covalent_radius)
-    except Exception:  # pragma: no cover
+    except (AttributeError, KeyError, ValueError, TypeError):  # pragma: no cover
         return 1.0
 
 
-def _assumptions_for(entry: dict[str, Any], extra: Optional[list[str]] = None) -> list[str]:
+def _assumptions_for(
+    entry: dict[str, Any], extra: list[str] | None = None
+) -> list[str]:
     out = [
         f"registry entry {entry['id']} ({entry.get('source', 'typical')})",
     ]
-    if entry.get("source", "typical") != "mp":
+    if entry["family"] == "bulk_spacegroup":
+        out.append(f"{entry['citation']}. No DFT relaxation performed.")
+    elif entry.get("source", "typical") != "mp":
         out.append(
             f"Lattice constant from registry typical value (a={entry.get('a')}); "
             "structure is unrelaxed."
@@ -112,7 +131,7 @@ def _assumptions_for(entry: dict[str, Any], extra: Optional[list[str]] = None) -
 # ---------------------------------------------------------------------------
 
 
-def _build_mx2(entry: dict[str, Any], vacuum: float, phase_override: Optional[str] = None):
+def _build_mx2(entry: dict[str, Any], vacuum: float, phase_override: str | None = None):
     from ase.build import mx2
 
     phase = phase_override or entry.get("phase", "2H")
@@ -274,9 +293,15 @@ def _build_janus(entry, vacuum):
     cat = entry["cation"]
     bot = entry["bottom"]
     top = entry["top"]
-    base_entry = {"id": f"{cat}{bot}2", "family": "mx2", "phase": "2H",
-                  "a": entry["a"], "thickness": 3.19, "source": "typical",
-                  "formula": f"{cat}{bot}2"}
+    base_entry = {
+        "id": f"{cat}{bot}2",
+        "family": "mx2",
+        "phase": "2H",
+        "a": entry["a"],
+        "thickness": 3.19,
+        "source": "typical",
+        "formula": f"{cat}{bot}2",
+    }
     struct, _ = _build_mx2(base_entry, vacuum, None)
     struct, _ = substitute_plane(struct, "top", bot, top)
     # Vegard lattice: average a of bottom and top MX2 entries
@@ -301,7 +326,9 @@ def _scale_inplane(struct: Structure, new_a: float) -> Structure:
     new_matrix[0] = [x * s for x in new_matrix[0]]
     new_matrix[1] = [x * s for x in new_matrix[1]]
     new_lattice = Lattice(new_matrix)
-    return Structure(new_lattice, [str(sp) for sp in struct.species], struct.frac_coords)
+    return Structure(
+        new_lattice, [str(sp) for sp in struct.species], struct.frac_coords
+    )
 
 
 def _build_functionalized(entry, vacuum):
@@ -332,8 +359,67 @@ _FAMILY_BUILDERS = {
 }
 
 
-def _build_family(entry: dict[str, Any], vacuum: float, phase_override: Optional[str] = None):
+def _check_bulk_phase(entry: dict[str, Any], phase: str | None) -> None:
+    if phase is None:
+        return
+    accepted = [entry["phase"], *entry.get("phase_aliases", [])]
+    if get_entry(phase) != entry and _norm(phase) not in {_norm(p) for p in accepted}:
+        raise ValueError(
+            f"clarifying_question: requested phase conflicts with {entry['id']}"
+        )
+
+
+def _build_bulk(entry: dict[str, Any]) -> tuple[Structure, list[str]]:
+    """Expand a cited conventional asymmetric unit in pymatgen's standard setting."""
+    params = entry["lattice"]
+    if len(params) != 6 or not all(math.isfinite(v) and v > 0 for v in params):
+        raise ValueError("Invalid bulk cell parameters")
+    lattice = Lattice.from_parameters(*params)
+    if (
+        any(a >= 180 for a in params[3:])
+        or not math.isfinite(lattice.volume)
+        or lattice.volume <= 0
+    ):
+        raise ValueError("Invalid bulk cell geometry")
+    shift = entry.get("origin_shift", (0, 0, 0))
+    species = []
+    positions = []
+    for element, *xyz in entry["asymmetric_unit"]:
+        if (
+            len(xyz) != 3
+            or len(shift) != 3
+            or not all(math.isfinite(v) for v in (*xyz, *shift))
+        ):
+            raise ValueError("Invalid fractional coordinates or origin shift")
+        species.append(element)
+        positions.append([(v + delta) % 1 for v, delta in zip(xyz, shift, strict=True)])
+    structure = Structure.from_spacegroup(
+        entry["spacegroup"], lattice, species, positions
+    )
+    expected = Composition(entry["formula"]) * entry["formula_units"]
+    if structure.composition != expected:
+        raise ValueError(
+            "Bulk composition mismatch. Check the space group and origin shift."
+        )
+    # Symmetry operation iteration order is not a site ID. Keep seeded selections
+    # reproducible across workers and preserve the species order of the source.
+    order = {el: idx for idx, el in enumerate(dict.fromkeys(species))}
+    structure.sort(key=lambda site: (order[site.specie.symbol], *site.frac_coords))
+    return structure, [
+        (
+            f"Conventional bulk source, {entry['symbol']} (No. {entry['spacegroup']}), "
+            f"{len(structure)} atoms, volume {structure.volume:.3f} Å³."
+        )
+    ]
+
+
+def _build_family(
+    entry: dict[str, Any], vacuum: float, phase_override: str | None = None
+):
     family = entry["family"]
+    if family == "bulk_spacegroup":
+        _check_bulk_phase(entry, phase_override)
+        return _build_bulk(entry)
     builder = _FAMILY_BUILDERS.get(family)
     if builder is None:
         raise ValueError(f"unknown family {family!r}")
@@ -342,15 +428,17 @@ def _build_family(entry: dict[str, Any], vacuum: float, phase_override: Optional
     return builder(entry, vacuum)
 
 
-def build(name: Any, vacuum_ang: Optional[float] = None, phase: Optional[str] = None) -> Structure:
-    """Build a monolayer Structure from a registry entry name."""
+def build(
+    name: Any, vacuum_ang: float | None = None, phase: str | None = None
+) -> Structure:
+    """Build a monolayer or a conventional bulk crystal by registry name."""
     entry = get_entry(name)
     if entry is None:
         raise ValueError(f"clarifying_question: unknown material {name!r} in registry")
+    if vacuum_ang is not None and is_bulk(name):
+        raise ValueError("Bulk crystals require a slab operation before adding vacuum")
     vacuum = vacuum_ang if vacuum_ang is not None else _VACUUM_DEFAULT
-    phase_override = phase
-    # allow phase from entry? source.phase handled by caller via build(name, phase=...)
-    struct, _ = _build_family(entry, float(vacuum), phase_override)
+    struct, _ = _build_family(entry, float(vacuum), phase)
     return struct
 
 
@@ -359,8 +447,19 @@ build_entry = build
 build_from_registry = build
 get_structure = build
 construct = build
-build_monolayer = build
-monolayer = build
+
+
+def build_monolayer(
+    name: str, vacuum_ang: float | None = None, phase: str | None = None
+) -> Structure:
+    if is_bulk(name):
+        raise ValueError(
+            "The selected registry entry is a bulk crystal. Specify a slab instead."
+        )
+    return build(name, vacuum_ang, phase)
+
+
+monolayer = build_monolayer
 
 
 def resolve_registry(source: Any, cell: str = "as_is"):
@@ -375,20 +474,42 @@ def resolve_registry(source: Any, cell: str = "as_is"):
     entry = get_entry(name)
     if entry is None:
         raise ValueError(f"clarifying_question: unknown material {name!r} in registry")
+    bulk = is_bulk(name)
+    if bulk:
+        _check_bulk_phase(entry, getattr(source, "polymorph_hint", None))
+        requested_group = getattr(source, "spacegroup", None)
+        if requested_group is not None:
+            normalized = "".join(
+                unicodedata.normalize("NFKC", str(requested_group)).split()
+            ).replace("_", "")
+            if normalized not in {
+                str(entry["spacegroup"]),
+                entry["symbol"].replace("_", ""),
+            }:
+                raise ValueError(
+                    f"clarifying_question: space group conflicts with {entry['id']}"
+                )
+        if getattr(source, "lattice_constant_ang", None) is not None:
+            raise ValueError(
+                "Use a strain operation to change the experimental bulk cell"
+            )
     vacuum = _VACUUM_DEFAULT
     struct, extra = _build_family(entry, vacuum, phase)
     assumptions = _assumptions_for(entry, extra)
-    if phase is not None and phase != entry.get("phase"):
+    if not bulk and phase is not None and phase != entry.get("phase"):
         assumptions.append(f"phase override: {phase}")
-    # cell conversion: registry builds monolayers with normal along z; honor cell
-    # conversion only for conventional/primitive via _convert_cell if requested
-    if cell not in (None, "as_is"):
+    # Bulk entries already describe the conventional cell in the cited setting.
+    if cell not in (None, "as_is") and not (bulk and cell == "conventional"):
         try:
             from app.builder.cell_ops import _convert_cell
 
             struct = _convert_cell(struct, cell)
             assumptions.append(f"converted the registry cell to its {cell} cell")
         except Exception as exc:  # pragma: no cover
+            if bulk:
+                raise ValueError(
+                    f"Could not convert bulk registry entry to {cell}"
+                ) from exc
             log.warning("cell conversion failed: %s", exc)
     return struct, None, assumptions
 
@@ -418,21 +539,17 @@ def _plane_indices(struct: Structure, plane: Any) -> list[int]:
         if name == "bottom":
             return groups[0]
         raise ValueError(
-            f"unknown plane {plane!r} "
-            "(use 'top', 'bottom' or a 0-based plane index)"
+            f"unknown plane {plane!r} (use 'top', 'bottom' or a 0-based plane index)"
         )
     # integer n (0-based from the bottom: 0 = lowest plane along the normal)
     try:
         n = int(plane)
     except (TypeError, ValueError):
         raise ValueError(
-            f"unknown plane {plane!r} "
-            "(use 'top', 'bottom' or a 0-based plane index)"
+            f"unknown plane {plane!r} (use 'top', 'bottom' or a 0-based plane index)"
         ) from None
     if n < 0 or n >= len(groups):
-        raise ValueError(
-            f"plane index {n} out of range (0..{len(groups) - 1})"
-        )
+        raise ValueError(f"plane index {n} out of range (0..{len(groups) - 1})")
     return groups[n]
 
 
@@ -511,13 +628,15 @@ def substitute_plane(
     bottom_entry = get_entry(f"{cation}{from_el}2") if cation else None
     top_entry = get_entry(f"{cation}{to_el}2") if cation else None
 
-    new_a: Optional[float] = None
+    new_a: float | None = None
     if bottom_entry and top_entry:
         new_a = (float(bottom_entry["a"]) + float(top_entry["a"])) / 2.0
         notes = [
-            "Lattice is an estimated Vegard average of the "
-            f"{bottom_entry['id']} and {top_entry['id']} registry entries "
-            "(W106)."
+            (
+                "Lattice is an estimated Vegard average of the "
+                f"{bottom_entry['id']} and {top_entry['id']} registry entries "
+                "(W106)."
+            )
         ]
     elif bottom_entry:
         r_from = _covalent_radius(from_el)
@@ -525,13 +644,17 @@ def substitute_plane(
         base_a = float(bottom_entry["a"])
         new_a = base_a * (r_to / r_from) if r_from > 0 else base_a
         notes = [
-            "Lattice is an estimated covalent-radius scaling of the "
-            f"{bottom_entry['id']} registry lattice (W106)."
+            (
+                "Lattice is an estimated covalent-radius scaling of the "
+                f"{bottom_entry['id']} registry lattice (W106)."
+            )
         ]
     else:
         notes = [
-            "No registry lattice for the substituted species; the parent "
-            "lattice was kept (estimated, W106)."
+            (
+                "No registry lattice for the substituted species; the parent "
+                "lattice was kept (estimated, W106)."
+            )
         ]
 
     if new_a is not None:
@@ -545,7 +668,11 @@ def substitute_plane(
 def _scale_inplane(structure, new_a, species=None):
     old_a = structure.lattice.a
     if old_a <= 0:
-        return Structure(structure.lattice, species or [str(s) for s in structure.species], structure.frac_coords)
+        return Structure(
+            structure.lattice,
+            species or [str(s) for s in structure.species],
+            structure.frac_coords,
+        )
     s = new_a / old_a
     new_matrix = [row[:] for row in structure.lattice.matrix]
     new_matrix[0] = [x * s for x in new_matrix[0]]
@@ -560,9 +687,14 @@ def _scale_inplane(structure, new_a, species=None):
 # ---------------------------------------------------------------------------
 
 
-def functionalize(structure: Structure, species: str, coverage: float = 1.0,
-                  pattern: str = "chair", side: str = "both",
-                  bond_length: Optional[float] = None) -> Structure:
+def functionalize(
+    structure: Structure,
+    species: str,
+    coverage: float = 1.0,
+    pattern: str = "chair",
+    side: str = "both",
+    bond_length: float | None = None,
+) -> Structure:
     """Add atoms above/below the sheet at bond-length distance.
 
     ``coverage`` is the fraction of base atoms that receive a functional
@@ -586,7 +718,7 @@ def functionalize(structure: Structure, species: str, coverage: float = 1.0,
     coords = [list(fc) for fc in structure.frac_coords]
     new_species = [str(s) for s in structure.species]
     n = len(structure)
-    k = max(0, min(n, int(round(n * float(coverage)))))
+    k = max(0, min(n, round(n * float(coverage))))
     indices = list(range(k))
     if pattern == "chair":
         for i in indices:
@@ -611,10 +743,23 @@ def functionalize(structure: Structure, species: str, coverage: float = 1.0,
 
 
 __all__ = [
-    "get_entry", "lookup", "resolve_entry", "find",
-    "list_entries", "all_entries", "entry_ids",
-    "build", "build_entry", "build_from_registry", "get_structure", "construct",
-    "build_monolayer", "monolayer",
+    "all_entries",
+    "build",
+    "build_entry",
+    "build_from_registry",
+    "build_monolayer",
+    "construct",
+    "entry_ids",
+    "find",
+    "functionalize",
+    "get_entry",
+    "get_structure",
+    "is_bulk",
+    "list_bulk_entries",
+    "list_entries",
+    "lookup",
+    "monolayer",
+    "resolve_entry",
     "resolve_registry",
-    "substitute_plane", "functionalize",
+    "substitute_plane",
 ]

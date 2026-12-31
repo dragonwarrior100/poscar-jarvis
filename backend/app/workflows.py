@@ -26,7 +26,7 @@ from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from app import alloy_sweep, gaudi, literature, llm, vasp_prep, workflow_ai
 from app import campaign_structures as structures
-from app.intent import Intent
+from app.intent import Intent, IntentV2
 from app.workflow_ai import LIMIT, Plan, Strict
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
@@ -56,7 +56,7 @@ class Upload(Strict):
 class Request(Strict):
     text: str = Field(min_length=1, max_length=4000)
     parent_id: ID | None = None
-    base: Intent | None = None
+    base: Intent | IntentV2 | None = None
     inputs: list[Upload] = Field(default_factory=list, max_length=LIMIT)
     seed: int | None = Field(default=None, ge=0, lt=2**32)
     mode: Literal["off", "screen", "relax"] = "off"
@@ -126,9 +126,7 @@ def _message(exc: Exception) -> str:
     ):
         return str(exc)[:450]
     if isinstance(exc, llm.LLMError):
-        if str(exc).startswith("voyager timed out"):
-            return "The model timed out. Try a smaller request, use the FCC grid option or upload POSCARs."
-        return "No usable model reply. Check the connection tests for the configured models."
+        return llm.model_failure(exc)
     # Do not return raw transport errors, URLs, script bodies or service responses.
     return f"{type(exc).__name__}. Check configured services and input files."
 
@@ -349,7 +347,10 @@ class Campaign:
         candidates = list(structures.expand(plan, self.state["seed"]))
         factory = structures.Factory(plan, [u.poscar for u in req.inputs])
         rows = [{"id": c.id, "label": c.label, "status": "queued"} for c in candidates]
-        self.checkpoint(stage="Building structures", total=len(rows), cases=rows)
+        stage = "Building structures"
+        if any(isinstance(s.intent, IntentV2) or s.layers for s in plan.series):
+            stage = "Matching in-plane cells and checking strain"
+        self.checkpoint(stage=stage, total=len(rows), cases=rows)
         seen = {}
         for i, (row, item) in enumerate(zip(rows, candidates), 1):
             self.stop()
@@ -457,6 +458,8 @@ class Campaign:
                 if key in parent:
                     self.state[key] = parent[key]
         else:
+            if parent.get("conversation"):
+                self.state["conversation"] = f"{prior_text}\n{req.text}"[-10000:]
             plan = self.make_plan(parent, prior, prior_text)
         self.stop()
         if plan.question:
@@ -464,6 +467,7 @@ class Campaign:
                 filter(None, [prior_text, req.text, plan.question])
             )[-10000:]
         else:
+            self.state.pop("conversation", None)
             self.state.pop("last_plan", None)
             self.state["plan"] = plan.model_dump(mode="json", exclude_none=True)
         for note in plan.assumptions:

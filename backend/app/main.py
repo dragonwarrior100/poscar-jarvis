@@ -158,7 +158,7 @@ class LatticeParams(ApiModel):
 
 
 class InterpretResponse(ApiModel):
-    intent: Intent
+    intent: Intent | IntentV2
     assumptions: list[Note] = Field(
         description=(
             "Mirrors intent.assumptions, so envelope-only clients do not have to dig into "
@@ -295,7 +295,7 @@ def interpret(body: InterpretRequest) -> InterpretResponse:
     try:
         intent = llm.interpret(body.text)
     except llm.LLMError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        raise HTTPException(status_code=502, detail=llm.model_failure(exc)) from exc
     return InterpretResponse(
         intent=intent,
         assumptions=list(intent.assumptions),
@@ -303,8 +303,8 @@ def interpret(body: InterpretRequest) -> InterpretResponse:
     )
 
 
-def _spacegroup_of(structure, intent: Intent):
-    if intent.source.kind == "molecule":
+def _spacegroup_of(structure, intent: Intent | IntentV2):
+    if isinstance(intent, Intent) and intent.source.kind == "molecule":
         return None
     if any(isinstance(op, PerturbOp) for op in intent.operations):
         return None
@@ -383,7 +383,7 @@ def _dedupe_preserve_order(items):
     return list(dict.fromkeys(items))
 
 
-def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
+def _make_build_result(intent: Intent | IntentV2, out, seed_used: int) -> BuildResult:
     structure = out.structure
     spacegroup = _spacegroup_of(structure, intent)
     sd = None
@@ -395,6 +395,8 @@ def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
         raise HTTPException(status_code=422, detail=str(exc))
     coords = intent.output.coords or "direct"
     comment = intent.output.comment or ""
+    if isinstance(intent, IntentV2):
+        comment = f"JARVIS seed={seed_used} {comment or 'matched interface'}"
     try:
         poscar = validate.write_poscar(
             structure, coords=coords, comment=comment, selective_dynamics=sd
@@ -415,12 +417,14 @@ def _make_build_result(intent: Intent, out, seed_used: int) -> BuildResult:
         log.warning("Builder persistence failed: %s", type(exc).__name__)
         storage_notice = "Storage could not be confirmed. Save the POSCAR from this result."
 
-    summary = _build_summary(intent, out, spacegroup)
-    try:
-        narration = llm.narrate(summary)
-    except llm.LLMError as exc:
-        log.warning("narration failed: %s", exc)
-        narration = f"Done. {structure.composition.reduced_formula}, {structure.num_sites} atoms. Ready to download."
+    narration = f"Done. {structure.composition.reduced_formula}, {structure.num_sites} atoms. Ready to download."
+    if isinstance(intent, IntentV2):
+        narration = f"Matched stack, {len(structure)} atoms. Review the strain and gap before relaxation."
+    elif intent.source.kind != "registry":
+        try:
+            narration = llm.narrate(_build_summary(intent, out, spacegroup))
+        except llm.LLMError as exc:
+            log.warning("narration failed (%s)", type(exc).__name__)
     # Defensive: Narration field caps at 1000 chars; long model output must not
     # fail BuildResult validation.
     narration = narration[:1000]
@@ -485,7 +489,7 @@ def generate(body: GenerateRequest) -> BuildResult:
     try:
         intent = llm.interpret(body.text)
     except llm.LLMError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        raise HTTPException(status_code=502, detail=llm.model_failure(exc)) from exc
     if intent.clarifying_question is not None:
         raise HTTPException(
             status_code=422, detail=f"clarifying_question: {intent.clarifying_question}"
@@ -516,7 +520,7 @@ def refine(body: RefineRequest) -> RefineResponse:
     try:
         intent, changes = llm.refine(body.text, body.previous_intent)
     except llm.LLMError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        raise HTTPException(status_code=502, detail=llm.model_failure(exc)) from exc
     return RefineResponse(
         intent=intent,
         assumptions=list(intent.assumptions),
@@ -579,6 +583,8 @@ def _streamed_build(
             result = _make_build_result(intent, out, out.seed)
             emit("done", result=result.model_dump(mode="json"),
                  intent=intent.model_dump(mode="json"), changes=changes)
+        except llm.LLMError as exc:
+            emit("error", error=llm.model_failure(exc))
         except HTTPException as exc:
             emit("error", error=str(exc.detail))
         except Exception as exc:  # noqa: BLE001 - the stream must report, never hang
@@ -611,7 +617,7 @@ def generate_stream(body: GenerateRequest) -> StreamingResponse:
     full BuildResult) or error. Accepts the same body as /api/generate.
     """
 
-    def get_intent() -> tuple[Intent, list[str]]:
+    def get_intent() -> tuple[Intent | IntentV2, list[str]]:
         return llm.interpret(body.text), []
 
     return _streamed_build(get_intent, body.seed)

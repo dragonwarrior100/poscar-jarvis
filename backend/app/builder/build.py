@@ -4,12 +4,30 @@ from __future__ import annotations
 
 import logging
 import random
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, Union
+from typing import Any
 
 from pymatgen.core import Structure
 
-from app import geom, mp_client, prototypes, validate
+from app import prototypes, registry, validate
+from app.builder.cell_ops import (
+    _apply_perturb,
+    _apply_strain,
+    _apply_supercell,
+)
+from app.builder.defect_ops import (
+    _apply_interstitial,
+    _apply_substitute,
+    _apply_vacancy,
+)
+from app.builder.facts import (
+    _measured_fact_warnings,
+    _measured_facts,
+)
+from app.builder.molecule_ops import _apply_box_molecule
+from app.builder.resolve import _layer_request, resolve_source
+from app.builder.slab_ops import _apply_slab
 from app.intent import (
     BoxMoleculeOp,
     Intent,
@@ -18,54 +36,11 @@ from app.intent import (
     Operation,
     PerturbOp,
     SlabOp,
-    Source,
     StrainOp,
     SubstituteOp,
     SupercellOp,
     VacancyOp,
 )
-
-from app.builder.cell_ops import (
-    _CELLS,
-    _coerce_cell,
-    _convert_cell,
-    _apply_supercell,
-    _apply_strain,
-    _apply_perturb,
-)
-
-from app.builder.slab_ops import (
-    _SLABGEN_PARAMS,
-    _GET_SLABS_PARAMS,
-    _SLABGEN_HAS_SYMMETRIC,
-    _GET_SLABS_HAS_SYMMETRIZE,
-    _apply_slab,
-)
-
-from app.builder.defect_ops import (
-    _HAVE_INTERSTITIAL_GENERATOR,
-    _have_interstitial_generator,
-    _INTERSTITIAL_MIN_DIST_ANG,
-    _fraction_to_count,
-    _apply_substitute,
-    _apply_vacancy,
-    _interstitial_candidates,
-    _apply_interstitial,
-)
-
-from app.builder.molecule_ops import _apply_box_molecule
-
-from app.builder.facts import (
-    _REPORT_VACUUM_ABOVE_ANG,
-    _VACUUM_MISMATCH_TOL_ANG,
-    _ATOMS_IN_NOTE_RE,
-    _LAYERS_IN_NOTE_RE,
-    _VACUUM_IN_NOTE_RE,
-    _measured_facts,
-    _measured_fact_warnings,
-)
-
-from app.builder.resolve import _layer_request, resolve_source
 
 log = logging.getLogger(__name__)
 
@@ -89,14 +64,14 @@ class BuildOutput:
     """
 
     structure: Structure
-    mp_id: Optional[str] = None
+    mp_id: str | None = None
     assumptions: list[str] = field(default_factory=list)
     seed: int = 0
     warnings: list[str] = field(default_factory=list)
     checks: list[Any] = field(default_factory=list)
 
 
-def _coerce_intent(intent: Union[Intent, dict[str, Any]]) -> Intent:
+def _coerce_intent(intent: Intent | dict[str, Any]) -> Intent:
     """Accept a validated ``Intent`` or a raw dict (validated on the spot)."""
     if isinstance(intent, Intent):
         return intent
@@ -131,7 +106,7 @@ def _coerce_op(op: Operation) -> Operation:
 
 
 def apply_operation(
-    structure: Structure, op: Union[Operation, dict[str, Any]], rng: random.Random
+    structure: Structure, op: Operation | dict[str, Any], rng: random.Random
 ) -> Structure:
     """Apply one operation, returning a new ``Structure`` (input untouched).
 
@@ -166,9 +141,9 @@ def apply_operation(
 
 
 def build(
-    intent: Union[Intent, dict[str, Any]],
-    seed: Optional[int] = None,
-    progress: Optional[Callable[[str], None]] = None,
+    intent: Intent | IntentV2 | dict[str, Any],
+    seed: int | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> BuildOutput:
     """Build a structure from a validated intent.
 
@@ -183,6 +158,8 @@ def build(
       The callback must never raise; when ``None`` (the default) behaviour is
       identical.
     * Operations run **in list order**.
+    * Matched v2 stacks also emit ``"matching"`` and report measured
+      per-component strains and interface geometry in their build notes.
     * ``assumptions`` are the intent's own notes followed by the builder's
       resolution notes. For molecule sources the boxing assumption reports
       the *effective* padding: the last ``box_molecule`` op's
@@ -196,17 +173,14 @@ def build(
     * An intent carrying a ``clarifying_question`` is rejected: the question
       must be answered before anything is built (AGENTS.md §4).
     """
-    if isinstance(intent, IntentV2):
-        raise ValueError(
-            "not implemented yet: v2 component pipeline is not available"
-        )
     if isinstance(intent, dict) and (
         intent.get("schema_version") == 2 or "components" in intent
     ):
-        raise ValueError(
-            "not implemented yet: v2 component pipeline is not available"
-        )
-    intent = _coerce_intent(intent)
+        if "source" in intent:
+            raise ValueError("Mixing v1 source and v2 components is not implemented")
+        intent = IntentV2.model_validate(intent)
+    if not isinstance(intent, IntentV2):
+        intent = _coerce_intent(intent)
     if intent.clarifying_question is not None:
         raise ValueError(
             "intent carries a clarifying_question; answer it before building"
@@ -215,6 +189,17 @@ def build(
         seed = random.randrange(_SEED_MAX)
     if not 0 <= seed < _SEED_MAX:
         raise ValueError(f"seed must be in 0..{_SEED_MAX - 1}, got {seed}")
+    if isinstance(intent, IntentV2):
+        from app.builder.interfaces import assemble
+
+        structure, notes, checks = assemble(intent, progress)
+        return BuildOutput(
+            structure=structure,
+            seed=seed,
+            assumptions=notes,
+            warnings=[c.message for c in checks if c.severity == "warning"],
+            checks=checks,
+        )
     rng = random.Random(seed)
 
     if progress is not None:
@@ -258,17 +243,17 @@ def build(
     if intent.source.kind == "formula":
         try:
             layer_request = _layer_request(intent.source)
-        except Exception:  # pragma: no cover - defensive: never fail a build
+        except ValueError:  # pragma: no cover - malformed layer count
             layer_request = None
             log.warning("layer-request parsing failed; skipping layer checks")
-    elif intent.source.kind == "registry":
+    elif intent.source.kind == "registry" and not registry.is_bulk(intent.source.value):
         layer_request = (1, intent.source.value)
     else:
         layer_request = None
     is_molecule = intent.source.kind == "molecule"
     if is_molecule:
-        periodic_flags: Optional[list[bool]] = None
-    elif has_slab_op or layer_request is not None or intent.source.kind == "registry":
+        periodic_flags: list[bool] | None = None
+    elif has_slab_op or layer_request is not None:
         periodic_flags = [True, True, False]
     else:
         periodic_flags = [True, True, True]

@@ -49,11 +49,12 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 from pydantic import ValidationError
 
+from app import interface_requests
 from app.intent import ELEMENTS, Intent, IntentV2
 
 log = logging.getLogger(__name__)
@@ -83,7 +84,45 @@ _prompt_cache: dict[str, str] = {}
 
 
 class LLMError(Exception):
-    """Any failure to get a usable answer out of Voyager. Message is user-safe."""
+    """Any failure to get a usable answer out of Voyager. Use model_failure for UI messages."""
+
+
+def _status(exc: LLMError) -> int | None:
+    match = re.match(
+        r"voyager (?:HTTP |unreachable after \d+ attempts \(last status: )(\d{3})\b",
+        str(exc),
+    )
+    return int(match[1]) if match else None
+
+
+def recoverable(exc: LLMError) -> bool:
+    status = _status(exc)
+    if status is not None:
+        return status in {404, 408, 429} or 500 <= status < 600
+    return str(exc).startswith((
+        "voyager timed out", "voyager unreachable",
+        "voyager returned an empty", "voyager 200 response lacks",
+    ))
+
+
+def model_failure(exc: LLMError) -> str:
+    """Map only known error categories to UI text. Never forward upstream bodies."""
+    status = _status(exc)
+    if status in {401, 403}:
+        return f"Voyager denied model access (HTTP {status}). Check ASU_API_KEY and model permissions in Connection checks."
+    if status == 429:
+        return "Voyager rate limit reached (HTTP 429). Wait a minute and retry."
+    if status:
+        return f"Voyager returned HTTP {status}. Test the configured model in Connection checks or upload POSCARs."
+    if str(exc).startswith("ASU_API_KEY"):
+        return "ASU_API_KEY is missing. Check the deployment secret and restart the app."
+    if str(exc).startswith("voyager timed out"):
+        return "The model timed out. Try a smaller request, use the FCC grid option or upload POSCARs."
+    if str(exc).startswith("voyager unreachable"):
+        return "The server could not reach Voyager. Run Connection checks and retry."
+    if str(exc).startswith(("voyager returned an empty", "voyager 200 response lacks")):
+        return "Voyager returned an empty or unreadable reply. Try a shorter request or upload POSCARs."
+    return "No usable model reply. Check the connection tests for the configured models."
 
 
 # --------------------------------------------------------------------------------------
@@ -110,7 +149,7 @@ def _interpret_system_prompt(v2: bool = False) -> str:
     stacks / placements, SPEC_STRUCTURES_V2.md §4) instead of the v1
     :class:`app.intent.Intent` schema. Default behavior is unchanged.
     """
-    prompt = _load_prompt("interpret.md")
+    prompt = interface_requests.stack_instructions() if v2 else _load_prompt("interpret.md")
     schema = json.dumps((IntentV2 if v2 else Intent).model_json_schema(), indent=2)
     return f"{prompt}\n\nThe Intent JSON Schema (output must validate against it):\n{schema}"
 
@@ -164,7 +203,7 @@ def _chat_completion(
         payload["reasoning_effort"] = reasoning_effort
 
     transport_attempts = _TRANSPORT_RETRIES + 1 if allow_transport_retries else 1
-    last_status: Optional[int] = None
+    last_status: int | None = None
     last_error = ""
     for attempt in range(transport_attempts):
         if attempt:
@@ -399,8 +438,7 @@ def _fast_path(text: str) -> Intent | None:
                     "operations": [],
                     "output": {},
                     "assumptions": [
-                        f"Interpreted {compact} as the ground-state structure "
-                        "from Materials Project"
+                        f"Interpreted {compact} as the ground-state structure from Materials Project"
                     ],
                     "confidence": 0.9,
                 }
@@ -424,7 +462,7 @@ def _fast_path(text: str) -> Intent | None:
 # --------------------------------------------------------------------------------------
 
 
-def interpret(text: str) -> Intent:
+def interpret(text: str) -> Intent | IntentV2:
     """Translate user text into a validated :class:`Intent`.
 
     On validation failure the Pydantic errors are fed back as a user message and
@@ -437,17 +475,23 @@ def interpret(text: str) -> Intent:
     missing-context requests ("like before", "make it bigger") are answered
     with a clarifying-question Intent before the canned intents are tried.
     """
-    fast = _fast_path(text)
+    local = interface_requests.local_intent(text)
+    if local is not None:
+        return local
+    v2 = interface_requests.wants_stack(text)
+    fast = None if v2 else _fast_path(text)
     if fast is not None:
         return fast
     if DEV_MOCK:
+        if v2:
+            return IntentV2(clarifying_question="Which two layers or slab faces should I match? Try WS2 on alpha-quartz (001).", confidence=0.3)
         underspecified = _mock_underspecified(text)
         if underspecified is not None:
             return underspecified
         return _mock_interpret(text)
 
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": _interpret_system_prompt()},
+        {"role": "system", "content": _interpret_system_prompt(v2=True) if v2 else _interpret_system_prompt()},
         {"role": "user", "content": text},
     ]
     problems: list[str] = []
@@ -461,7 +505,10 @@ def interpret(text: str) -> Intent:
         )
         messages.append({"role": "assistant", "content": raw})
         try:
-            return Intent.model_validate(_extract_json(raw))
+            result = (IntentV2 if v2 else Intent).model_validate(_extract_json(raw))
+            if v2 and not result.clarifying_question and not interface_requests.complete_stack(result):
+                raise LLMError("Return a complete ordered stack or a clarifying question")
+            return result
         except (LLMError, ValidationError) as exc:
             problems.append(str(exc))
             log.warning("interpret attempt %d failed validation: %s", attempt, exc)
@@ -509,7 +556,12 @@ changes ["rerolled defect placement"] (the client mints a new seed).
 
 
 def _refine_system_prompt(v2: bool = False) -> str:
-    return f"{_interpret_system_prompt(v2=v2)}\n{_REFINE_MODE_ADDENDUM}"
+    suffix = (
+        " When asked to stack a second material, keep the previous source in a component and add the other. "
+        "Return the full v2 stack within intent in the refinement envelope."
+        if v2 else ""
+    )
+    return f"{_interpret_system_prompt(v2=v2)}\n{_REFINE_MODE_ADDENDUM}{suffix}"
 
 
 def _parse_refine_output(
@@ -562,8 +614,13 @@ def refine(text: str, previous_intent: Intent | IntentV2) -> tuple[Intent | Inte
     text = text.strip()
     if not text:
         raise LLMError("refine requires non-empty text")
-    v2 = isinstance(previous_intent, IntentV2)
+    local = interface_requests.local_intent(text, previous_intent)
+    if local is not None:
+        return local, ["Updated the interface request"]
+    v2 = isinstance(previous_intent, IntentV2) or interface_requests.wants_stack(text)
     if DEV_MOCK:
+        if v2 and not isinstance(previous_intent, IntentV2):
+            return IntentV2(clarifying_question="Specify the bottom surface and top layer to match.", confidence=0.3), []
         if v2:
             return _mock_refine_v2(text, previous_intent)
         return _mock_refine(text, previous_intent)
@@ -594,7 +651,10 @@ def refine(text: str, previous_intent: Intent | IntentV2) -> tuple[Intent | Inte
         )
         messages.append({"role": "assistant", "content": raw})
         try:
-            return _parse_refine_output(raw, v2=v2)
+            updated, changes = _parse_refine_output(raw, v2=v2)
+            if v2 and not updated.clarifying_question and not interface_requests.complete_stack(updated):
+                raise LLMError("Return a complete ordered stack or a clarifying question")
+            return updated, changes
         except (LLMError, ValidationError) as exc:
             problems.append(str(exc))
             log.warning("refine attempt %d failed validation: %s", attempt, exc)
@@ -1718,10 +1778,10 @@ def diagnostics_chat() -> dict[str, Any]:
 
 __all__ = [
     "DEV_MOCK",
-    "LLMError",
     "VOYAGER_BASE_URL",
     "VOYAGER_MODEL",
     "VOYAGER_REASONING_EFFORT",
+    "LLMError",
     "diagnostics_chat",
     "interpret",
     "narrate",

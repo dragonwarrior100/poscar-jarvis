@@ -28,31 +28,87 @@ export interface BuildResult {
   seed: number;
 }
 
-export interface Intent {
-  source: {
-    kind: 'mp_id' | 'formula' | 'chemsys' | 'prototype' | 'molecule';
-    value: string;
-    polymorph_hint?: string | null;
-    spacegroup?: string | number | null;
-    elements_for_prototype?: Record<string, string> | null;
-    lattice_constant_ang?: number | null;
-    selection?: 'ground_state' | 'lowest_ehull_matching_hint' | 'exact_id';
-  };
-  cell: 'conventional' | 'primitive' | 'as_is';
+interface MaterialSource {
+  kind: 'mp_id' | 'formula' | 'chemsys' | 'prototype' | 'molecule' | 'registry' | 'xyz';
+  value: string;
+  polymorph_hint?: string | null;
+  spacegroup?: string | number | null;
+  phase?: string | null;
+  elements_for_prototype?: Record<string, string> | null;
+  lattice_constant_ang?: number | null;
+  selection?: 'ground_state' | 'lowest_ehull_matching_hint' | 'exact_id';
+}
+
+interface IntentFields {
   operations: Array<{
     op: 'supercell' | 'slab' | 'substitute' | 'vacancy' | 'interstitial' | 'strain' | 'perturb' | 'box_molecule';
     [key: string]: unknown;
   }>;
   output: {
     selective_dynamics?: 'none' | 'fix_bottom_fraction';
-    fix_fraction?: number;
+    fix_fraction?: number | null;
     coords: 'direct' | 'cartesian';
-    comment: string;
+    comment?: string | null;
   };
   assumptions: string[];
   clarifying_question: string | null;
   confidence: number;
 }
+
+// Legacy intents have no version key. Keep the wire representation unchanged
+// through Builder history, streaming refinements and the Workflow base intent.
+export interface IntentV1 extends IntentFields {
+  schema_version?: never;
+  source: MaterialSource;
+  cell: 'conventional' | 'primitive' | 'as_is';
+}
+
+export interface IntentV2 extends IntentFields {
+  schema_version: 2;
+  components: Array<{
+    id: string;
+    kind: string;
+    source: MaterialSource;
+    miller?: [number, number, number] | null;
+    n_layers?: number | null;
+    repeat?: [number, number] | null;
+    termination?: string | null;
+    passivation?: string | null;
+    fixed_bottom_layers?: number | null;
+    periodic?: [boolean, boolean, boolean] | null;
+    orientation?: string | null;
+    site?: string | null;
+  }>;
+  stack?: {
+    order: string[];
+    interfaces: Array<{
+      between: [string, string];
+      gap_A: number | 'auto';
+      shift_frac: [number, number] | 'search';
+      twist_deg: number;
+    }>;
+    match: { max_strain_pct: number; max_atoms: number; strain_on: string[] };
+    vacuum_A: number;
+  } | null;
+  placements: Array<{
+    component: string;
+    into: { interface: [string, string] };
+    coverage: { per_cell: number };
+    candidates?: number | null;
+  }>;
+  alloys: Array<{
+    component: string;
+    sublattice: { element: string };
+    species: Record<string, number>;
+    mode: 'sqs' | 'random';
+    n_structures?: number | null;
+    seed_base?: number | null;
+    shells?: number | null;
+  }>;
+  checks: Record<string, unknown>;
+}
+
+export type Intent = IntentV1 | IntentV2;
 
 export interface Candidate {
   mp_id: string;
@@ -163,7 +219,7 @@ export async function generate(text: string, seed?: number, signal?: AbortSignal
 // stream always closes after either. A clarifying question arrives as an
 // `error` frame whose message starts with "clarifying_question: ".
 
-/** Ordered stage ids the backend streams for every build (Task 7 contract). */
+/** Common stages only. The HUD adds optional steps as their SSE events arrive. */
 export const BUILD_STAGES = [
   'interpreting',
   'querying_materials_project',
@@ -199,6 +255,7 @@ export function stageLabel(stage: string): string {
     interpreting: 'interpreting request',
     querying_materials_project: 'querying materials project',
     building_lattice: 'building lattice',
+    matching: 'matching cells · up to 20 s',
     applying_operations: 'applying operations',
     validating: 'validating',
     writing_poscar: 'writing POSCAR',

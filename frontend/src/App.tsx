@@ -18,7 +18,7 @@ import useSpeech from './hooks/useSpeech';
 import useVoice from './hooks/useVoice';
 import { readHistory, removeHistory, writeHistory } from './historyDb';
 import { useWorkflow } from './workflow';
-import { WorkflowBar, WorkflowInspector, WorkflowSidebar, WorkflowStart } from './components/Workflow';
+import { StackExample, WorkflowBar, WorkflowFailure, WorkflowInspector, WorkflowSidebar, WorkflowStart } from './components/Workflow';
 
 // ---------------------------------------------------------------------------
 // Constants & small helpers
@@ -452,7 +452,14 @@ function App() {
   function restoreSavedRequest() {
     resetTransient();
     setWorkflowText(wf.run?.alloy_request ?? wf.run?.text ?? '');
-    wf.restore();
+    if (wf.archived) {
+      wf.restore();
+    } else {
+      // A failed run may already have reached Studio. Open a separate draft
+      // with the same seed and settings, leaving remote compute disabled.
+      wf.open('');
+      wf.setOptions({...wf.options, mode: 'off'});
+    }
     requestAnimationFrame(focusCommand);
   }
 
@@ -815,6 +822,8 @@ function App() {
 
   // --- Derived ------------------------------------------------------------------
   const ringScale = 1 + Math.max(0, Math.min(1, level)) * 0.9;
+  const failure = workflowMode && wf.run?.status === 'failed'
+    ? <WorkflowFailure run={wf.run} edit={restoreSavedRequest} /> : null;
   const status = workflowMode
     ? wf.missing ? 'Unavailable' : wf.archived ? 'Saved' : wf.sendingLabel || wf.run?.status || 'Idle'
     : loading
@@ -905,7 +914,12 @@ function App() {
               setWorkflowText(request);
               focusCommand();
             }}/> : <>
-            {hideViewer && (
+            {hideViewer && failure && (
+              <div className="absolute inset-0 flex items-center justify-center overflow-y-auto p-4">
+                <div className="my-auto w-full max-w-lg">{failure}</div>
+              </div>
+            )}
+            {hideViewer && !failure && (
               <div className="absolute inset-0 flex items-center justify-center px-6">
                 <div className="max-w-md space-y-3 text-center">
                   <div className="font-mono text-xs uppercase tracking-widest text-cyan-300">
@@ -977,6 +991,8 @@ function App() {
             </>}
           </div>
 
+          {/* If a build survived the failure, keep its 3D preview interactive. */}
+          {!hideViewer && failure}
           {workflowMode && <WorkflowBar w={wf} fill={choice => { setWorkflowText(choice); focusCommand(); }}/>}
 
           {/* Banners: clarifying question + error, terminal-style */}
@@ -1108,6 +1124,12 @@ function App() {
 
           {/* Command bar */}
           <div className="border-t border-neutral-800 bg-neutral-950/80 px-4 py-3 backdrop-blur">
+            {!workflowMode && !single && !loading && !listening && !clarifying && (
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                <span className="font-mono text-[11px] uppercase tracking-widest text-neutral-400">Try</span>
+                <StackExample fill={request => { setText(request); focusCommand(); }}/>
+              </div>
+            )}
             <form id="command-bar" onSubmit={handleSubmit} className="flex flex-wrap items-center gap-2 xl:gap-3">
               <span
                 aria-hidden="true"
@@ -1129,6 +1151,8 @@ function App() {
                       : canRepeat ? 'Describe changes or rerun the same plan…'
                       : wf.run ? 'Refine the batch or answer a question…'
                       : 'Describe a batch of materials…'
+                    : currentIntent?.schema_version === 2
+                      ? 'Refine the stack, e.g. “increase the vacuum to 25 Å”'
                     : currentIntent
                       ? 'refine it — e.g. "make it 4x4x1" or "add a sulfur vacancy"'
                       : 'e.g. a 3×3×1 supercell of anatase TiO2 with one oxygen vacancy'

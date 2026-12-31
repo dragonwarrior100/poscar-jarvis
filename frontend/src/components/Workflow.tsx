@@ -579,7 +579,7 @@ export function WorkflowBar({w, fill}: {w: Workflow; fill: (choice: string) => v
       </div>}
       {w.running && run && <progress aria-label="Workflow progress" className="block h-1 w-full accent-cyan-400"
         value={run.total > 0 ? Math.min(run.done,run.total) : undefined} max={run.total || 1}/>}
-      {run && ['failed','partial'].includes(run.status) && run.notes.length > 0 &&
+      {run?.status === 'partial' && run.notes.length > 0 &&
         <p className="max-h-20 overflow-y-auto break-words text-amber-200">{run.notes[run.notes.length - 1]}</p>}
       {(connection || previewError || error) && <div role="alert" className={row}>
         <span className="max-h-24 overflow-auto whitespace-pre-wrap break-words text-rose-300">
@@ -593,6 +593,31 @@ export function WorkflowBar({w, fill}: {w: Workflow; fill: (choice: string) => v
           w.useBase ? 'Using the current Builder intent' : 'New workflow · describe one structure or an entire batch'}
       </p>}
     </div>
+  );
+}
+
+export function WorkflowFailure({run, edit}: {run: Run; edit: () => void}) {
+  return (
+    <div role="alert" className="space-y-2 rounded-md border border-amber-400/30 bg-neutral-950/95 px-4 py-3 text-left">
+      <h3 className="font-mono text-xs uppercase tracking-widest text-amber-300">Workflow stopped</h3>
+      <p className="max-h-32 overflow-auto whitespace-pre-wrap break-words text-sm leading-relaxed text-neutral-100">
+        {run.notes[run.notes.length - 1] || run.stage}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={action} onClick={edit}>Edit request</button>
+        <span className="text-xs text-neutral-400">New draft · Gaudi off · reattach any files</span>
+      </div>
+    </div>
+  );
+}
+
+const stackExample = 'Build a monolayer of WS2 on alpha-quartz SiO2 (001) with shared strain matching, max strain 3%, max 400 atoms, 20 Å vacuum';
+
+export function StackExample({fill}: {fill: (text: string) => void}) {
+  return (
+    <button type="button" className={action} title={stackExample} onClick={() => fill(stackExample)}>
+      WS2 on α-quartz (001) · shared strain
+    </button>
   );
 }
 
@@ -613,10 +638,13 @@ export function WorkflowStart({w, fill}: {w: Workflow; fill: (text: string) => v
             ? 'Run as is to skip the planner, or describe how to transform the inputs. Each file becomes a separate case.'
             : 'Speak or type a request below. Select any case to inspect its structure, then refine the whole batch in your next message.'}
         </p>
-        {!w.inputs.length && !w.useBase && <button type="button" className={action}
-          onClick={() => fill('Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.')}>
-          Size a FeNiZnCr sweep · 2×2×2 FCC
-        </button>}
+        {!w.inputs.length && !w.useBase && <div className="flex flex-wrap gap-2">
+          <button type="button" className={action}
+            onClick={() => fill('Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.')}>
+            Size a FeNiZnCr sweep · 2×2×2 FCC
+          </button>
+          <StackExample fill={fill}/>
+        </div>}
         <button type="button" onClick={() => fill(text)}
           className="group block w-full rounded-md border border-cyan-400/30 bg-cyan-400/[0.04] px-4 py-3 text-left transition-colors hover:border-cyan-400/70 hover:bg-cyan-400/10">
           <span className={row + ' mb-2 font-mono text-[11px] uppercase tracking-widest text-cyan-300'}>

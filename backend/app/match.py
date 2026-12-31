@@ -141,47 +141,14 @@ def _is_diag(M: list[list[int]]) -> bool:
     return M[0][1] == 0 and M[1][0] == 0
 
 
-def _lattice_angle_deg(L: np.ndarray) -> float:
-    v1 = np.asarray(L, dtype=float)[:, 0]
-    v2 = np.asarray(L, dtype=float)[:, 1]
-    n1 = float(np.linalg.norm(v1))
-    n2 = float(np.linalg.norm(v2))
-    if n1 < 1e-12 or n2 < 1e-12:
-        return 0.0
-    c = float(np.dot(v1, v2) / (n1 * n2))
-    c = max(-1.0, min(1.0, c))
-    return float(np.degrees(np.arccos(c)))
-
-
-def _allowed_rotations_deg(L: np.ndarray) -> set[float]:
-    L = np.asarray(L, dtype=float)
-    v1 = L[:, 0]
-    v2 = L[:, 1]
-    n1 = float(np.linalg.norm(v1))
-    n2 = float(np.linalg.norm(v2))
-    ang = _lattice_angle_deg(L)
-    equal = abs(n1 - n2) < 1e-6 * max(n1, n2, 1.0)
-    if equal and (abs(ang - 60.0) < 1e-6 or abs(ang - 120.0) < 1e-6):
-        return {0.0, 60.0, 120.0, 180.0, 240.0, 300.0}
-    if equal and abs(ang - 90.0) < 1e-6:
-        return {0.0, 90.0, 180.0, 270.0}
-    return {0.0, 180.0}
-
-
-def _rotation_allowed(deg: float, allowed: set[float], tol: float = 1e-4) -> bool:
-    for a in allowed:
-        diff = abs(((deg - a + 180.0) % 360.0) - 180.0)
-        if diff <= tol:
-            return True
-    return False
-
-
-def _candidate_valid(Ls: list[np.ndarray], reports: list[dict[str, Any]]) -> bool:
-    for L, r in zip(Ls, reports):
-        allowed = _allowed_rotations_deg(L)
-        if not _rotation_allowed(float(r.get("rotation_deg", 0.0)), allowed):
-            return False
-    return True
+def _candidate_valid(reports: list[dict[str, Any]], rigid: list[bool]) -> bool:
+    # A rotational symmetry of a Bravais lattice need not be a symmetry of
+    # its atomic basis. strain_to_target applies pure strain only.
+    return all(
+        report["rotation_deg"] <= 1e-6
+        and (not fixed or report["max_abs_pct"] <= _LIMIT_EPS)
+        for report, fixed in zip(reports, rigid)
+    )
 
 
 def _not_found(candidate: dict[str, Any] | None) -> dict[str, Any]:
@@ -210,10 +177,7 @@ def find_match(
     if ncomp == 0 or len(atoms_per_cell) != ncomp:
         return _not_found(None)
 
-    try:
-        Ls = [_as_lattice(L) for L in lattices]
-    except ValueError:
-        raise
+    Ls = [_as_lattice(L) for L in lattices]
     ats = [int(a) for a in atoms_per_cell]
 
     stiff: list[float | None] | None = stiffness
@@ -265,6 +229,20 @@ def find_match(
             return
         if cur_atoms["v"] > max_atoms:
             return
+        # For a rotation-free deformation with principal strains bounded
+        # by e, ||T-L||_F <= e ||L||_F. The triangle inequality cheaply rules
+        # out incompatible trial bases before running a nonlinear optimizer.
+        # Keep diagonal candidates for the closest-miss diagnostic.
+        if best_any is not None and any(not _is_diag(m) for m in cur_Ms):
+            bounds = [
+                (0.0 if fixed else max_strain_pct / 100.0) * np.linalg.norm(lat)
+                for lat, fixed in zip(cur_Ls, rig)
+            ]
+            if any(
+                np.linalg.norm(cur_Ls[0] - cur_Ls[i]) > bounds[0] + bounds[i] + 1e-7
+                for i in range(1, ncomp)
+            ):
+                return
         try:
             target = _choose_target_cached(
                 tuple(_lattice_key(L) for L in cur_Ls), stiff_key, rig_key
@@ -284,7 +262,7 @@ def find_match(
                 "reports": [dict(r) for r in reports],
                 "n_atoms": int(cur_atoms["v"]),
             }
-        valid = _candidate_valid(cur_Ls, reports)
+        valid = _candidate_valid(reports, rig)
         if valid and (best_key is None or key < best_key):
             best_key = key
             best = {

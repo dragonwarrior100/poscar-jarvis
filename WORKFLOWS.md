@@ -106,6 +106,20 @@ This optional manifest requests a 2 GiB ReadWriteOnce volume from the default St
 
 Start with a prompt, select the current Builder intent as a parent, or add POSCARs individually or as a folder. The current intent is rebuilt with its seed unless overridden. Upload the precise POSCAR if you need an exact historical file. The planner can see the prompt, prior plan, current intent and upload names. Geometry is constructed in Python. The planner receives neither submit scripts nor uploaded coordinates.
 
+### Build a matched interface
+
+In a new Builder chat or Workflow run, click **WS2 on α-quartz (001) · shared strain** and press Enter. For a local test leave Gaudi on Skip and turn off literature review. This example uses the bundled crystal data and pymatgen without calling a model or Materials Project.
+
+The example puts a 3×3 WS₂ monolayer on a 2×2 α-quartz (001) slab two oriented unit cells thick. Both materials can strain by up to 3%. The resulting 99-atom geometry has about −1.46% in-plane strain in quartz and +1.51% in WS₂. The 3.3 Å plane gap, unpassivated cleavage and lateral alignment are starting assumptions. Inspect the termination, relax the atoms and test slab thickness and vacuum convergence before using energies.
+
+- Try “increase the vacuum to 24 Å” or “set the gap to 3.5 Å” to revise the stack. When the Builder parent is selected in Workflow, “use current structure” reuses the intent.
+- “WS2 on alpha-quartz (001) with max strain 3%” keeps the substrate rigid. The small 2×2 / 3×3 match needs about 3.0126% in the film, so the strict 3% test fails. Decide whether to allow more strain or share it.
+- The interface builder supports two to four untwisted ordered sheets and slabs. Its bounded integer search has a 400-atom ceiling per matched structure and a 20-second search budget. A missed match does not prove no supercell exists. Use explicit MP IDs and surface indices for other crystals, or supply an already assembled POSCAR for disordered interfaces, special passivation, explicit terminations or twist.
+
+### Troubleshoot planning
+
+A failed model call with zero cases precedes structure construction. Check the message in **Run** and use **Edit request** to start a fresh draft. Reattach files and reselect Gaudi if needed. The configured planner can fall back once per attempt to the Builder model on timeouts, temporary service errors or empty responses. For HTTP 401 or 403 check Voyager access and the deployment secret. The per-run case limit is a separate check.
+
 **Count a bulk alloy sweep before running it**
 
 Choose **Size a FeNiZnCr sweep** or enter “Build a 2×2×2 Ni FCC alloy with all compositions of FeNiZnCr, 3 orderings each.” For a first test turn research off and choose **Skip**. This simple bulk FCC request uses a local grid planner and the Ni prototype. It needs no live AI or Materials Project call. A conventional 32-site cell gives 6,545 integer compositions including pure endpoints, or 19,635 requests before deduplication. The application limit is per run. It bounds memory, export size and dispatches.

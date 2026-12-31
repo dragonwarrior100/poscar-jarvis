@@ -15,10 +15,11 @@ from pymatgen.core import Structure
 from pymatgen.io.ase import AseAtomsAdaptor
 from pymatgen.io.vasp import Poscar
 
-from app import builder, match, stack, strain, validate
+from app import builder, match, registry, stack, strain, validate
 from app.intent import (
     ELEMENTS,
     Intent,
+    IntentV2,
     InterstitialOp,
     PerturbOp,
     SubstituteOp,
@@ -289,7 +290,7 @@ def checked(
     return [c.as_dict() for c in checks]
 
 
-def _random(intent: Intent) -> bool:
+def _random(intent: Intent | IntentV2) -> bool:
     return any(
         isinstance(op, (VacancyOp, InterstitialOp, SubstituteOp, PerturbOp))
         for op in intent.operations
@@ -372,12 +373,27 @@ class Factory:
             or (
                 spec.intent
                 and (
-                    spec.intent.source.kind == "registry"
+                    isinstance(spec.intent, IntentV2)
+                    or (
+                        spec.intent.source.kind == "registry"
+                        and not registry.is_bulk(spec.intent.source.value)
+                    )
                     or any(o.op == "slab" for o in spec.intent.operations)
                 )
             )
         )
         checks = checked(s, slab=slab, counts=dict(+expected))
+        notes = parent.assumptions
+        if isinstance(spec.intent, IntentV2):
+            # Substitution and adsorbates preserve the matched in-plane lattice.
+            # A plain structure check cannot recover strain or estimation flags.
+            checks.extend(
+                c.as_dict() for c in parent.checks if c.code in {"W101", "W106"}
+            )
+            if item.fractions or item.guest:
+                notes = [
+                    "Parent before mixing or adsorption — " + note for note in notes
+                ]
         raw = spec.upload is not None and not (
             spec.operations or item.fractions or item.guest
         )
@@ -401,17 +417,17 @@ class Factory:
             inherited = [note for note in inherited if note not in old_checks]
         warnings = list(
             dict.fromkeys(
-                inherited
-                + [c["message"] for c in checks if c["severity"] == "warning"]
+                inherited + [c["message"] for c in checks if c["severity"] == "warning"]
             )
         )
         return {
             "poscar": poscar,
             "mp_id": parent.mp_id,
             "seed": item.seed,
-            "assumptions": [*parent.assumptions, item.label, *extra],
+            "assumptions": [*notes, item.label, *extra],
             "slab": slab,
-            "molecule": bool(spec.intent and spec.intent.source.kind == "molecule"),
+            "molecule": isinstance(spec.intent, Intent)
+            and spec.intent.source.kind == "molecule",
             "warnings": warnings,
             "checks": checks,
             "sha": hashlib.sha256(poscar.encode()).hexdigest(),

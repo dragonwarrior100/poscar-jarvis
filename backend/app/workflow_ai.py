@@ -11,8 +11,8 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app import llm
-from app.intent import ELEMENTS, Intent, Operation
+from app import interface_requests, llm
+from app.intent import ELEMENTS, Intent, IntentV2, Operation
 
 LIMIT = 256
 PLANNER = os.getenv("WORKFLOW_PLANNER", "kimi-k3-1-pro")
@@ -21,25 +21,52 @@ Label = Annotated[str, Field(min_length=1, max_length=120)]
 Positive = Annotated[int, Field(ge=1, le=50)]
 
 
-def ask_json(system: str, payload: dict, *, role: str = "planner") -> dict:
-    """Bound the planner request and keep JSON-format fallback on Voyager."""
+def ask_json(
+    system: str,
+    payload: dict,
+    *,
+    role: str = "planner",
+    abandoned: threading.Event | None = None,
+) -> dict:
+    """Try the configured Builder model once on transient planner failure."""
     if os.getenv("DEV_MOCK") == "1":
         raise llm.LLMError("Live AI disabled in mock mode")
-    raw = llm._chat_completion(
-        [
-            {"role": "system", "content": system},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-        ],
-        max_tokens=8192 if role == "planner" else 4096,
-        temperature=0.1,
-        want_json=True,
-        model=PLANNER if role == "planner" else RESEARCH,
-        **(
-            {"timeout_s": 60.0, "allow_transport_retries": False}
-            if role == "planner"
-            else {}
-        ),
-    )
+    messages = [
+        {"role": "system", "content": system},
+        {
+            "role": "user",
+            "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        },
+    ]
+    if role == "planner":
+
+        def request(model: str) -> str:
+            return llm._chat_completion(
+                messages,
+                max_tokens=8192,
+                temperature=0.1,
+                want_json=True,
+                model=model,
+                timeout_s=38.0,
+                allow_transport_retries=False,
+            )
+
+        try:
+            raw = request(PLANNER)
+        except llm.LLMError as exc:
+            if not llm.recoverable(exc) or PLANNER == llm.VOYAGER_MODEL:
+                raise
+            if abandoned and abandoned.is_set():
+                raise TimeoutError("Planning was cancelled") from exc
+            raw = request(llm.VOYAGER_MODEL)
+    else:
+        raw = llm._chat_completion(
+            messages,
+            max_tokens=4096,
+            temperature=0.1,
+            want_json=True,
+            model=RESEARCH,
+        )
     data = llm._extract_json(raw)
     if not isinstance(data, dict):
         raise ValueError("Expected an object from Voyager")  # noqa: TRY004 - invalid model output is repairable
@@ -94,7 +121,7 @@ class Adsorbate(Strict):
 
 class Series(Strict):
     label: Label
-    intent: Intent | None = None
+    intent: Intent | IntentV2 | None = None
     surface: Surface | None = None
     layers: Layers | None = None
     upload: int | None = Field(default=None, ge=0, le=LIMIT - 1)
@@ -137,6 +164,15 @@ class Series(Strict):
                 raise ValueError(
                     "Use real elements and nonnegative site fractions summing to one"
                 )
+        if isinstance(self.intent, IntentV2):
+            if not interface_requests.complete_stack(self.intent):
+                raise ValueError(
+                    "Specify a complete ordered stack or ask a question at plan level"
+                )
+            if self.operations:
+                raise ValueError(
+                    "Put in-plane stack repeats in intent.operations. Never repeat the vacuum."
+                )
         if self.intent and self.intent.clarifying_question:
             raise ValueError("Put clarifications at the plan level")
         return self
@@ -168,13 +204,20 @@ class Plan(Strict):
         return self
 
 
-RULES = """Plan a materials study. Return one JSON object conforming to the supplied schema.
+RULES = (
+    """Plan a materials study. Return one JSON object conforming to the supplied schema.
 Never write coordinates, code, INCAR, shell, references or instructions to tools. The client sets
 compute controls separately. Preserve all unchanged aspects of the previous plan on follow-ups.
 If impossible, ambiguous, over 256 cases or unsupported, return just a concise question. No invented
 structures or lattice constants. No amorphous, charged cells, SQS, NEB, MD or predicted activities.
 Use intent for one ordinary JARVIS build, including MP id, formula+polymorph, prototype or molecule.
-Use registry only for known layered monolayers, e.g. WS2, graphene or MoS2. For arbitrary supported
+For heterostructures and matched interfaces, put a schema_version 2 object in series.intent,
+with components and stack. Apply the following rules to that nested intent only. Return questions
+in the outer Plan.question.
+"""
+    + interface_requests.stack_instructions()
+    + """
+For arbitrary supported
 slabs use an intent with ordered slab then supercell operations. Use surface for common ASE pure metal
 slabs with exact [nx,ny,atomic layers], total vacuum and fixed bottom layers. Use layers for untwisted
 2D stacks, bottom first. Upload indices start at zero. Use series.operations for operations on the
@@ -194,9 +237,10 @@ control that must survive screening. Only share a family across series when comp
 Record defaults in assumptions. Consider the supplied current build or previous plan authoritative
 unless explicitly changed. Never respond with a different material in lieu of unsupported requests.
 """
+)
 
 
-def _demo(text: str, base: Intent | None, previous: Plan | None) -> Plan:
+def _demo(text: str, base: Intent | IntentV2 | None, previous: Plan | None) -> Plan:
     """Explicit offline test fixture. Unsupported requests ask rather than silently substituting."""
     if previous and previous.series:
         data = previous.model_dump()
@@ -238,12 +282,17 @@ def _demo(text: str, base: Intent | None, previous: Plan | None) -> Plan:
     intent = llm.refine(text, base)[0] if base else llm.interpret(text)
     if intent.clarifying_question:
         return Plan(question=intent.clarifying_question)
-    return Plan(series=[Series(label=intent.source.value, intent=intent)])
+    return _one_build(intent)
+
+
+def _one_build(intent: Intent | IntentV2) -> Plan:
+    label = intent.source.value if isinstance(intent, Intent) else "Matched interface"
+    return Plan(series=[Series(label=label[:120], intent=intent)])
 
 
 def plan(
     text: str,
-    base: Intent | None,
+    base: Intent | IntentV2 | None,
     previous: Plan | None,
     names: list[str],
     prior_text: str | None,
@@ -253,6 +302,25 @@ def plan(
 ) -> Plan:
     if previous and previous.series and text.strip().lower() == "repeat plan":
         return previous
+    if not names and (
+        (not previous and not prior_text)
+        or (previous and len(previous.series) == 1 and previous.series[0].intent)
+    ):
+        current = previous.series[0].intent if previous else base
+        if current is not None and text.strip().lower() in {
+            "use current",
+            "use current structure",
+            "use the current structure",
+            "use as is",
+        }:
+            return previous or _one_build(current)
+        local = interface_requests.local_intent(text, current)
+        if local:
+            if not previous:
+                return _one_build(local)
+            data = previous.model_dump()
+            data["series"][0]["intent"] = local.model_dump()
+            return Plan.model_validate(data)
     if (
         names
         and not previous
@@ -278,6 +346,13 @@ def plan(
             else [],
         )
     if mock:
+        if not previous and prior_text and interface_requests.wants_stack(prior_text):
+            full = interface_requests.local_intent(text, base)
+            if isinstance(full, IntentV2):
+                return _one_build(full)
+            return Plan(
+                question="Include both materials and the slab face together, for example WS2 on alpha-quartz (001)."
+            )
         return _demo(text, base, previous)
     payload: dict[str, Any] = {
         "request": text,
@@ -291,7 +366,9 @@ def plan(
         if abandoned and abandoned.is_set():
             raise TimeoutError("Planning was cancelled")
         try:
-            parsed = ask_json(RULES, payload)
+            parsed = ask_json(
+                RULES, payload, **({"abandoned": abandoned} if abandoned else {})
+            )
             result = Plan.model_validate(parsed)
             for spec in result.series:
                 if spec.upload is not None and spec.upload >= len(names):
@@ -305,11 +382,28 @@ def plan(
                 raise ValueError("Include each uploaded input in the initial plan")
             return result
         except (ValidationError, ValueError, llm.LLMError) as exc:
+            if isinstance(exc, ValidationError) and any(
+                error["msg"].startswith(f"Value error, Maximum {LIMIT} candidates")
+                or error.get("ctx", {}).get("max_length") == LIMIT
+                or error.get("ctx", {}).get("le") == LIMIT
+                for error in exc.errors(include_input=False)
+            ):
+                return Plan(
+                    question=f"That plan exceeds {LIMIT} cases per run. Split the sweep or reduce the number of arrangements."
+                )
             if isinstance(exc, llm.LLMError) and not str(exc).startswith(
                 "model output is not valid JSON"
             ):
                 raise
             if attempt == 2:
+                if isinstance(exc, llm.LLMError):
+                    return Plan(
+                        question="Voyager returned invalid or incomplete JSON after three attempts. Try a smaller request or upload POSCARs."
+                    )
+                if interface_requests.wants_stack(text):
+                    return Plan(
+                        question="I couldn't validate both components. Specify the film, substrate phase, Miller face and allowed strain."
+                    )
                 return Plan(
                     question="I couldn't validate that plan. Specify the parent, site fractions, and number of orderings or split the sweep."
                 )

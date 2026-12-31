@@ -495,6 +495,10 @@ class Component(_Strict):
     source: Source
     miller: Optional[list[int]] = None
     n_layers: Optional[int] = Field(default=None, ge=1, le=100)
+    #: Optional minimum in-plane repeats before commensurate matching.
+    repeat: list[Annotated[int, Field(ge=1, le=50)]] | None = Field(
+        default=None, min_length=2, max_length=2
+    )
     #: "auto" or a termination description; the builder owns the vocabulary.
     termination: Optional[str] = Field(default=None, max_length=100)
     #: Passivating species (e.g. "H") or null.
