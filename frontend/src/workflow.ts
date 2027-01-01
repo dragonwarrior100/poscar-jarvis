@@ -23,6 +23,8 @@ export interface Settings {
   geometry: 'auto' | 'bulk' | 'slab' | 'molecule';
   encut?: number;
   spacing: number;
+  spacing_locked?: boolean;
+  generate_submit?: boolean;
   potentials?: Record<string, string>;
   enmax?: Record<string, number>;
   spin?: boolean;
@@ -33,6 +35,7 @@ export interface Options {
   settings: Settings;
   keep: number;
   batch: number;
+  auto_batch?: boolean;
   fmax: number;
   model: 'matpes' | 'omat' | 'r2scan' | 'surface' | 'molecule';
   cell: 'fixed' | 'bulk';
@@ -40,6 +43,7 @@ export interface Options {
 }
 interface PoscarInput { name: string; poscar: string }
 interface WorkflowRequest extends Options {
+  research_mode: 'vasp';
   restage?: boolean;
   text: string;
   parent_id?: string;
@@ -60,7 +64,28 @@ interface Row {
   error?: string;
   group?: string;
 }
+interface Tuning {
+  worker: number;
+  batch_size: number;
+  best_size: number;
+  splits: number;
+  batches: number;
+}
+interface MethodValue {
+  reference: number;
+  material: string;
+  scope: 'formula' | 'family';
+  geometry: string;
+  tag: string;
+  value: number | number[];
+  quote: string;
+  section: string;
+}
 export interface Run extends Options {
+  research_mode?: 'legacy' | 'vasp';
+  settings_evidence?: MethodValue[];
+  applied_count?: number;
+  staged?: number;
   updated: number;
   tool_activity?: {tool: string; detail: string; status: 'running' | 'ok' | 'retry' | 'error'}[];
   choices?: string[];
@@ -92,11 +117,18 @@ export interface Run extends Options {
   plan: { series?: object[] } | null;
   mock: boolean;
   queries?: string[];
-  studio?: { workers?: number; options: { model: string; fmax: number; mode: string } };
+  studio?: {
+    workers?: number;
+    batch_tuning?: Tuning[];
+    batches?: { job: string; batch_tuning?: Tuning[] }[];
+    options: { model: string; fmax: number; mode: string } };
 }
 export interface Detail {
   build: BuildResult;
   vasp: {
+    applied?: Record<string, number>;
+    generated_submit?: boolean;
+    spacing?: number;
     incar: string;
     kpoints: string;
     full_kpoints: number;
@@ -121,9 +153,9 @@ export interface Detail {
 }
 
 const DEFAULTS: Options = {
-  research: true, mode: 'off', keep: 5, batch: 3, fmax: 0.05,
+  research: true, mode: 'off', keep: 5, batch: 3, auto_batch: true, fmax: 0.05,
   model: 'matpes', cell: 'fixed',
-  settings: { task: 'relax', geometry: 'auto', spacing: 0.22 },
+  settings: { task: 'relax', geometry: 'auto', spacing: 0.22, generate_submit: true },
 };
 const HISTORY = 'poscar-jarvis:workflows';
 const SCRIPTS = 'poscar-jarvis:profiles';
@@ -367,10 +399,9 @@ export function useWorkflow(
             report('Browser copy incomplete · keep this page open and export available results'));
         }
         if (hydrated.current !== id && !busy(data) && config) {
-          // Restore the options that produced this revision. Shell scripts are
-          // supplied only by the browser, never by the planner or a paper.
+          // Preserve the user's choices. Uploaded scripts remain browser-managed.
           const {model, cell, mode, keep, batch, fmax, seed, settings, research} = data;
-          setOptions({model, cell, mode: config?.gaudi ? mode : 'off', keep, batch, fmax, seed, settings, research});
+          setOptions({model, cell, mode: config?.gaudi ? mode : 'off', keep, batch, fmax, seed, settings, research, auto_batch: data.auto_batch ?? true});
           hydrated.current = id;
         }
         setConnection('');
@@ -394,7 +425,7 @@ export function useWorkflow(
           setArchived(true);
           setMissing(false);
           const {model, cell, mode, keep, batch, fmax, seed, settings, research} = copy;
-          setOptions({model, cell, mode, keep, batch, fmax, seed, settings, research});
+          setOptions({model, cell, mode, keep, batch, fmax, seed, settings, research, auto_batch: copy.auto_batch ?? true});
           hydrated.current = '';
         } else if (lost) {
           setRun(null);
@@ -507,7 +538,7 @@ export function useWorkflow(
     if (!archived || !run) return;
     const {model, cell, keep, batch, fmax, seed, settings, research} = run;
     open('');
-    setOptions({model, cell, mode: 'off', keep, batch, fmax, seed, settings, research});
+    setOptions({model, cell, mode: 'off', keep, batch, fmax, seed, settings, research, auto_batch: run.auto_batch ?? true});
   }
 
   function accept(result: {id: string; initial?: Run}) {
@@ -532,7 +563,7 @@ export function useWorkflow(
     if (!config || locked || !text.trim() || (id && !run)) return;
     await action('Starting', async () => {
       const payload: WorkflowRequest = {
-        ...options, text: text.trim(), profiles, restage,
+        ...options, research_mode: 'vasp', text: text.trim(), profiles, restage,
         ...(run ? { parent_id: run.id } : useBase && base ? { base, seed: options.seed ?? baseSeed ?? undefined } : {}),
         ...(inputs.length ? { inputs } : {}),
       };

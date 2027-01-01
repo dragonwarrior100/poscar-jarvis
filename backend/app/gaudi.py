@@ -151,6 +151,8 @@ def _encode(data: dict) -> bytes:
 
 def _payload(cases: Mapping[str, dict], options: dict, *, chips: int = 1) -> bytes:
     data = {k: options[k] for k in ("mode", "cell", "model", "batch", "fmax", "keep")}
+    if options.get("auto_batch") is True:
+        data["auto_batch"] = True
     data.update(files=files_for(cases, options["cell"]), steps=1000, chips=chips)
     return _encode(data)
 
@@ -237,7 +239,9 @@ def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> by
             raise ValueError(
                 "Studio session unavailable. Check the private service URL."
             )
-        payload = _payload(cases, options, chips=chips)
+        auto = options.get("auto_batch") is True
+        tuning = auto and session.headers.get("X-Studio-Auto-Batch") == "1"
+        payload = _payload(cases, {**options, "auto_batch": tuning}, chips=chips)
         if len(payload) > MAX_ZIP:
             raise ValueError(
                 "Batch exceeds Studio's 64 MiB upload limit, split the run."
@@ -267,7 +271,14 @@ def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> by
         job = _checked(response, "upload").json()["id"]
         del payload, response
         _check_job(job)
-        notify(f"Gaudi · starting · {chips} HPU" + ("s" if chips != 1 else ""), job)
+        status = f"Gaudi · starting · {chips} HPU" + ("s" if chips != 1 else "")
+        if auto:
+            status += (
+                " · auto batch"
+                if tuning
+                else f" · older Studio, fixed batch {options['batch']}"
+            )
+        notify(status, job)
         return _monitor(client, job, notify, stop, len(cases), options["fmax"])
 
 
@@ -287,7 +298,7 @@ def resume(
 
 def _workers(rows: object) -> str:
     """Show only bounded numeric telemetry, never text from a remote log."""
-    if not isinstance(rows, list) or not 2 <= len(rows) <= 4:
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
         return ""
     parts = []
     for rank, row in enumerate(rows, 1):
@@ -304,6 +315,13 @@ def _workers(rows: object) -> str:
             force = row.get("max_force")
             if type(force) in (int, float) and 0 <= force < 1e6:
                 text += f" ({force:.3g} eV/Å)"
+        size = row.get("batch_size")
+        sizing = " (auto)" if row.get("auto_batch") is True else ""
+        valid = type(size) is int and 1 <= size <= 16
+        if len(rows) == 1:
+            return f"Batch {size}{sizing}" if valid else ""
+        if valid:
+            text += f" batch {size}{sizing}"
         parts.append(text)
     return f"{len(parts)} HPUs · " + " · ".join(parts)
 
@@ -609,4 +627,34 @@ def read_results(
     workers = opts.get("workers")
     if type(workers) is int and 1 <= workers <= 4:
         metadata["workers"] = workers
+    if opts.get("auto_batch") is True:
+        metadata["options"]["auto_batch"] = True
+        if tuning := _tuning(
+            data["summary"].get("batch_tuning"), metadata.get("workers")
+        ):
+            metadata["batch_tuning"] = tuning
     return resolved, metadata
+
+
+def _tuning(rows: object, workers: int | None) -> list[dict[str, int]]:
+    """Retain only bounded measurements, never arbitrary fields from ZIPs."""
+    if not isinstance(rows, list) or len(rows) != workers:
+        return []
+    fields = {
+        "worker": 4,
+        "batch_size": 16,
+        "best_size": 16,
+        "splits": 10**9,
+        "batches": 10**9,
+    }
+    clean = []
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or row.get("worker") != i:
+            return []
+        if any(
+            type(row.get(k)) is not int or not 0 <= row[k] <= limit
+            for k, limit in fields.items()
+        ):
+            return []
+        clean.append({k: row[k] for k in fields})
+    return clean

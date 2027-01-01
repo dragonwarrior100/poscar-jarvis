@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pymatgen.core import Element, Structure
 from pymatgen.io.vasp.inputs import Poscar
 
+from app import vasp_recipe
 from app.validate import _COMMONLY_MAGNETIC_3D_METALS, VerifiedPoscar
 
 Energy = Annotated[float, Field(gt=0, le=10000, allow_inf_nan=False, strict=True)]
@@ -37,6 +38,8 @@ class Settings(BaseModel):
     enmax: dict[str, Energy] = Field(default_factory=dict)
     potentials: dict[str, str] = Field(default_factory=dict)
     spin: bool | None = Field(default=None, strict=True)
+    spacing_locked: bool = Field(default=False, strict=True)
+    generate_submit: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def check_potentials(self) -> Settings:
@@ -99,9 +102,9 @@ class Profile(BaseModel):
         )
 
 
-def _sampling(
+def _geometry(
     structure: Structure, settings: Settings, reasons: list[str], warnings: list[str]
-) -> tuple[str, list[int], list[float]]:
+) -> tuple[str, set[int], list[float]]:
     # g_i · r / 2π = fractional_i. The normal cell height is 2π / |g_i|,
     # including skew cells. Fold before taking the largest cyclic gap.
     reciprocal = structure.lattice.reciprocal_lattice.abc
@@ -146,14 +149,7 @@ def _sampling(
             warnings.append(
                 "Check asymmetric-slab dipoles, vacuum and dispersion treatment."
             )
-    mesh = [
-        1 if i in vacuum else max(1, math.ceil(length / settings.spacing - 1e-10))
-        for i, length in enumerate(reciprocal)
-    ]
-    reasons.append(
-        f"Γ-centered mesh from reciprocal vector lengths including 2π, target {settings.spacing:g} Å⁻¹."
-    )
-    return geometry, mesh, gaps
+    return geometry, vacuum, gaps
 
 
 def _choose(
@@ -219,6 +215,9 @@ def prepare(
     poscar: str | VerifiedPoscar,
     settings: dict[str, Any] | Settings,
     profiles: list[dict[str, Any] | Profile],
+    *,
+    evidence: list[dict] | None = None,
+    series_elements: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Recommend a reproducible starting deck. Leave the exact POSCAR untouched."""
 
@@ -244,14 +243,48 @@ def prepare(
     missing = [e for e in elements if e not in cfg.enmax]
     reasons: list[str] = []
     warnings: list[str] = []
-    geometry, mesh, gaps = _sampling(s, cfg, reasons, warnings)
-    k = math.prod(mesh)
+    geometry, vacuum, gaps = _geometry(s, cfg, reasons, warnings)
+    relax = cfg.task == "relax"
     # Use the entire mapping to hold cutoff fixed across a composition series.
     ceiling = max(cfg.enmax.values(), default=0.0)
-    cutoff = cfg.encut or float(max(500, math.ceil(1.3 * ceiling)))
+    values = {
+        "ENCUT": cfg.encut or float(max(500, math.ceil(1.3 * ceiling))),
+        "KSPACING": cfg.spacing,
+        "EDIFF": 1e-6,
+    }
+    if relax:
+        values["EDIFFG"] = -0.03
+    applied: dict[str, int] = {}
+    if evidence:
+        locked = {"ENCUT"} if cfg.encut is not None else set()
+        if (
+            cfg.spacing_locked
+            or cfg.spacing != Settings.model_fields["spacing"].default
+        ):
+            locked.add("KSPACING")
+        values, applied = vasp_recipe.choose(
+            evidence,
+            {el: int(n) for el, n in s.composition.get_el_amt_dict().items()},
+            series_elements,
+            geometry,
+            values,
+            locked,
+            reasons,
+            warnings,
+        )
+    cutoff = values["ENCUT"]
+    spacing = values["KSPACING"]
+    mesh = [
+        1 if i in vacuum else max(1, math.ceil(length / spacing - 1e-10))
+        for i, length in enumerate(s.lattice.reciprocal_lattice.abc)
+    ]
+    k = math.prod(mesh)
+    reasons.append(
+        f"Γ-centered mesh from reciprocal vector lengths including 2π, target {spacing:g} Å⁻¹."
+    )
     if cfg.encut is None:
         reasons.append(
-            "Using the larger of 500 eV and 1.3 × the largest supplied batch ENMAX, rounded up."
+            "The cutoff floor is the larger of 500 eV and 1.3 × the largest supplied batch ENMAX, rounded up."
         )
     else:
         reasons.append("Using the explicitly requested plane-wave cutoff.")
@@ -291,7 +324,10 @@ def prepare(
         reasons.append(
             "Excluded vasp_gam scripts because the mesh has multiple points."
         )
+    generated = not rules and cfg.generate_submit
+    profile, script = None, None
     if choice:
+        profile, script = choice.name, choice.script
         limits = [
             f"{field}={value:g}"
             for field, value in choice.model_dump(
@@ -303,14 +339,20 @@ def prepare(
         reasons.append(
             f"Selected {choice.name} ({', '.join(limits) or 'unrestricted profile'})."
         )
+    elif generated:
+        profile, script = vasp_recipe.phoenix_draft(len(s), work)
+        reasons.append(f"{profile} from atom count and relative workload.")
+        warnings.append(
+            "Generated ASU Phoenix CPU draft. Review the account, module, MPI binary, "
+            "node count, 64 GB per node and 24-hour request before submission."
+        )
     else:
         warnings.append("No matching Slurm profile. No submission script attached.")
-    relax = cfg.task == "relax"
     tags = [
         "GGA = PE",
         f"ENCUT = {cutoff}",
         "PREC = Accurate",
-        "EDIFF = 1E-6",
+        f"EDIFF = {values['EDIFF']}" if "EDIFF" in applied else "EDIFF = 1E-6",
         "ISMEAR = 0",
         "SIGMA = 0.05",
         "ALGO = Normal",
@@ -321,7 +363,9 @@ def prepare(
     if spin:
         tags.append(f"MAGMOM = {len(s)}*1.0")
     if relax:
-        tags.extend(["IBRION = 2", "ISIF = 2", "NSW = 500", "EDIFFG = -0.03"])
+        tags.extend(
+            ["IBRION = 2", "ISIF = 2", "NSW = 500", f"EDIFFG = {values['EDIFFG']}"]
+        )
         reasons.append("Ionic relaxation at fixed cell preserves strain and vacuum.")
     else:
         tags.extend(["IBRION = -1", "NSW = 0"])
@@ -332,8 +376,11 @@ def prepare(
         + " ".join(map(str, mesh))
         + "\n0 0 0\n",
         "potentials": potentials,
-        "profile": choice.name if choice else None,
-        "script": choice.script if choice else None,
+        "profile": profile,
+        "script": script,
+        "applied": applied,
+        "generated_submit": generated,
+        "spacing": spacing,
         "reasons": reasons,
         "warnings": warnings,
         "mesh": mesh,

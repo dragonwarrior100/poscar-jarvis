@@ -64,6 +64,18 @@ function Profiles({w}: {w: Workflow}) {
     <details>
       <summary className={drawer}>Slurm scripts · {w.profiles.length}</summary>
       <div className="space-y-3 pb-4">
+        {!w.profiles.length && <>
+          <label className={row}>
+            <span className="text-neutral-200">Generate Phoenix CPU script</span>
+            <input type="checkbox" className="h-4 w-4 accent-cyan-400" checked={!!w.options.settings.generate_submit}
+              onChange={e => {
+                const generate_submit = e.target.checked;
+                w.setOptions(prev => ({...prev, settings: {...prev.settings, generate_submit}}));
+              }}/>
+          </label>
+          {w.options.settings.generate_submit && <p>Include a submit.sh draft with each VASP input set. Check resources and the VASP module before submitting.</p>}
+        </>}
+        {!!w.profiles.length && <p>Your scripts take priority. Cases outside their limits receive no script.</p>}
         <p>Upload only trusted scripts with a shebang, Unix line endings and #SBATCH directives. Remove credentials, arrays and --chdir.</p>
         <div className="flex"><Upload label="Add scripts" multiple select={files => void w.attach(files, 'script')} /></div>
         {w.profiles.length > 0 && <>
@@ -259,7 +271,8 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
           <span className="text-neutral-200">Literature review</span>
           <input type="checkbox" className="h-4 w-4 accent-cyan-400" checked={o.research} onChange={e => update({research:e.target.checked})}/>
         </label>
-        {o.research && config && !config.mock && <p>Review phases and methods first, then compare validated relaxations with papers. Public searches use formulas and elements. Your prompt stays out of public searches.</p>}
+        {o.research && <p>Find published VASP settings for the material or family. Apply compatible values where you leave settings on auto. Your overrides take priority.</p>}
+        {o.research && config && !config.mock && <p>OpenAlex and Europe PMC receive formulas, elements and search terms. Your prompt stays out of public searches.</p>}
         <label className="block">
           <span className="mb-1 block text-neutral-200">Gaudi MLIP</span>
           <select className={control} value={o.mode} disabled={!config?.gaudi}
@@ -286,8 +299,15 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
           </select>
           <div className="grid grid-cols-2 gap-2">
             <NumberInput label="Force · eV/Å" min={0.005} max={1} step="any" value={o.fmax} change={fmax => update({fmax})}/>
-            <NumberInput label="Batch per HPU" max={16} value={o.batch} change={batch => update({batch})}/>
+            <label>Batch per HPU
+              <select className={control} value={o.auto_batch ? 'auto' : 'manual'}
+                onChange={e => update({auto_batch:e.target.value === 'auto', batch:e.target.value === 'auto' ? 3 : o.batch})}>
+                <option value="auto">Auto</option><option value="manual">Manual</option>
+              </select>
+            </label>
+            {!o.auto_batch && <NumberInput label="Batch size" max={16} value={o.batch} change={batch => update({batch})}/>}
           </div>
+          {o.auto_batch && <p>Each worker tunes its batch size using throughput and available memory.</p>}
           <p>Studio uses up to 4 HPUs automatically. Each structure gets up to 1,000 FIRE steps to reach its target.</p>
           {o.mode === 'screen' && <NumberInput label="Keep per comparison group" max={100} value={o.keep} change={keep => update({keep})}/>}
         </>}
@@ -314,7 +334,9 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
               </select>
             </label>
             <NumberInput optional label="ENCUT · eV" placeholder="Auto" max={10000} step="any" value={s.encut} change={encut => settings({encut})} />
-            <NumberInput label="Δk · Å⁻¹" min={0.001} max={10} step="any" value={s.spacing} change={spacing => settings({spacing})} />
+            <NumberInput optional label="Δk · Å⁻¹" placeholder="Auto · 0.22" min={0.001} max={10} step="any"
+              value={s.spacing_locked || s.spacing !== 0.22 ? s.spacing : undefined}
+              change={spacing => settings({spacing:spacing ?? 0.22, spacing_locked:spacing != null})} />
           </div>
           <label className="block">Spin polarization
             <select className={control} value={s.spin == null ? 'auto' : String(s.spin)}
@@ -455,6 +477,30 @@ function Papers({run, inspect}: {run: Run; inspect: (id: string) => void}) {
   const [measured, ...advice] = (run.post_review ?? '').split('\n\n');
   return (
     <div className="space-y-4 overflow-y-auto p-4 text-sm leading-relaxed text-neutral-300">
+      {run.research_mode === 'vasp' && run.research && <section className="space-y-2">
+        <h3 className={small}>Published VASP settings</h3>
+        {run.applied_count != null && <p className="text-cyan-200">
+          {run.staged === 1 ? (run.applied_count ? 'This case uses cited settings.' : 'This case uses your settings and defaults.')
+            : run.applied_count.toLocaleString() + ' of ' + (run.staged?.toLocaleString() ?? '—') + ' prepared cases use cited settings.'}
+        </p>}
+        {!!run.settings_evidence?.length ? <>
+          <p className="text-xs text-neutral-400">Reported values across the batch. See VASP for the values used in this case.</p>
+          {run.settings_evidence.map((m, i) => (
+            <details key={i} className="rounded border border-neutral-800 px-2 py-1.5 text-xs">
+              <summary className="cursor-pointer break-words">
+                <span className="font-mono text-cyan-200">[{m.reference}] {m.tag === 'MESH' ? 'Mesh' : m.tag} · {Array.isArray(m.value) ? m.value.join(' × ') : m.value + (m.tag === 'EDIFFG' ? ' eV/Å' : m.tag === 'KSPACING' ? ' Å⁻¹' : ' eV')}</span>
+                <span className="mt-1 block text-neutral-400">{m.material} · {m.scope}{m.geometry !== 'unknown' && ' · ' + m.geometry}</span>
+              </summary>
+              <p className="mt-2 break-words text-neutral-300">{m.section} · “{m.quote}”</p>
+              {/^https?:\/\//i.test(run.papers[m.reference - 1]?.url ?? '') &&
+                <a className={link + ' mt-2 block break-words'} href={run.papers[m.reference - 1].url} target="_blank" rel="noreferrer">
+                  {run.papers[m.reference - 1].title} ↗
+                </a>}
+              {m.tag === 'MESH' && <p className="mt-1 text-amber-200">Reference only. The mesh depends on the simulation cell.</p>}
+            </details>
+          ))}
+        </> : run.pre_review && <p>No verified settings found. Check the defaults and your overrides in VASP.</p>}
+      </section>}
       {run.post_review && <section className="space-y-2">
         <h3 className={small}>After relaxation</h3>
         {stats && <div className="space-y-1 font-mono text-xs">
@@ -485,8 +531,8 @@ function Papers({run, inspect}: {run: Run; inspect: (id: string) => void}) {
           {advice.map((part, i) => <p key={i} className="whitespace-pre-wrap break-words">{part}</p>)}
         </> : <p className="whitespace-pre-wrap break-words">{measured}</p>}
       </section>}
-      {run.pre_review ? <details className="space-y-2" open={!run.post_review}>
-        <summary className={drawer}>Initial review · phases and methods</summary>
+      {run.pre_review ? <details className="space-y-2" open={!run.post_review && !run.settings_evidence?.length}>
+        <summary className={drawer}>{run.research_mode === 'vasp' ? 'Methods review' : 'Initial review · phases and methods'}</summary>
         <p className="whitespace-pre-wrap break-words">{run.pre_review}</p>
       </details> : !run.post_review && <>
         <h3 className={small}>Literature review</h3>
@@ -495,7 +541,7 @@ function Papers({run, inspect}: {run: Run; inspect: (id: string) => void}) {
       </>}
       {!!run.papers.length && <h3 className={small}>Sources · {run.papers.length}</h3>}
       {!!run.queries?.length && <details>
-        <summary className={drawer}>OpenAlex searches</summary>
+        <summary className={drawer}>Public searches</summary>
         {run.queries.map(q => <p key={q} className="break-words text-xs text-neutral-400">{q}</p>)}
       </details>}
       {run.papers.map((p, i) => (
@@ -517,12 +563,20 @@ function Deck({w, papers}: {w: Workflow; papers: () => void}) {
   return (
     <div className="space-y-4 overflow-y-auto p-4 text-xs leading-relaxed text-neutral-300">
       <h3 className={small}>Suggested VASP inputs</h3>
+      {w.run?.research_mode === 'vasp' && w.run.research && <div className="space-y-1.5 rounded border border-neutral-800 p-2.5">
+        <p className={small}>Settings from papers</p>
+        {v.applied && Object.keys(v.applied).length ? Object.entries(v.applied).map(([tag, ref]) => (
+          <div key={tag} className={row}><span className="font-mono text-cyan-200">{tag}</span> <span>Source [{ref}]</span></div>
+        )) : <p>No published values applied. Using your settings and defaults.</p>}
+        <button type="button" className={link} onClick={papers}>Inspect paper excerpts →</button>
+      </div>}
       {w.run?.post_review && <div className="space-y-1 rounded border border-neutral-800 p-2">
         <p>Paper comparisons are advisory. Your inputs stay unchanged.</p>
         <button type="button" className={link} onClick={papers}>Review relaxation and VASP checks →</button>
       </div>}
       <dl className="grid grid-cols-2 gap-y-1.5 font-mono text-xs">
         <dt>Geometry</dt><dd>{v.geometry}</dd>
+        {v.spacing != null && <><dt>Δk</dt><dd>{v.spacing} Å⁻¹</dd></>}
         <dt>Full k points</dt><dd>{v.full_kpoints}</dd>
         <dt>ENCUT</dt><dd>{v.encut} eV</dd>
         <dt>Work estimate</dt><dd className="break-all">{v.work?.toLocaleString()}</dd>
@@ -618,6 +672,14 @@ function Report({w, run}: {w: Workflow; run: Run}) {
         <p className="break-all font-mono">{run.id}</p>
         <p>Seed · {run.seed}</p>
         {run.studio && <p>Studio · {run.studio.options.mode} · {run.studio.options.model} · {run.studio.options.fmax} eV/Å</p>}
+        {run.studio && (run.studio.batches ?? [run.studio]).map((part, i) => part.batch_tuning?.length ? (
+          <details key={i} open={!i}>
+            <summary className={drawer}>Auto batch{run.studio?.batches && ' · upload ' + (i + 1)}</summary>
+            {part.batch_tuning.map(t => <p key={t.worker} className="font-mono text-[11px]">
+              W{t.worker} · {t.batches} batches · recent best {t.best_size || '—'}{t.splits ? ' · splits ' + t.splits : ''}
+            </p>)}
+          </details>
+        ) : null)}
         {!!run.studio?.workers && <p>Studio workers · {run.studio.workers}</p>}
         {run.gaudi_id && <p className="break-all">Gaudi · {run.gaudi_id}</p>}
       </div>
@@ -650,12 +712,13 @@ export function WorkflowInspector({w}: {w: Workflow}) {
         <h2 className="font-mono text-[11px] uppercase tracking-[0.25em] text-cyan-400">Run sequence</h2>
         {[
           ['Build & validate', w.inputs.length ? w.inputs.length + (w.inputs.length === 1 ? ' uploaded structure' : ' uploaded structures') : 'Expand your request into individual cases.'],
-          ['Literature', o.research ? 'Check reported phases, methods and DFT settings.' : 'Skipped'],
+          ['Literature', o.research ? 'Find cited VASP parameters for the same material or family.' : 'Skipped'],
           ['Gaudi', o.mode === 'off' ? 'Export Studio inputs for a separate run.' :
             o.mode === 'screen' ? 'Shortlist distinct results within each compatible group.' : 'Pre-relax every candidate.'],
           ['VASP & Slurm', w.profiles.length
-            ? 'Match each case against your ' + w.profiles.length + (w.profiles.length === 1 ? ' script profile.' : ' script profiles.') : 'Prepare inputs without a submit script.'],
-          ...(o.research && o.mode !== 'off' ? [['After relaxation', 'Check geometry changes, compare energies within groups and review VASP settings against published methods.']] : []),
+            ? 'Match each case against your ' + w.profiles.length + (w.profiles.length === 1 ? ' script profile.' : ' script profiles.') : o.settings.generate_submit
+              ? 'Prepare INCAR, KPOINTS and a Phoenix submit.sh draft for each selected POSCAR.'
+              : 'Prepare INCAR and KPOINTS for each selected POSCAR.'],
         ].map(([title, body], i) => (
           <div className="flex gap-3" key={title}>
             <span className="font-mono text-cyan-400">0{i + 1}</span>

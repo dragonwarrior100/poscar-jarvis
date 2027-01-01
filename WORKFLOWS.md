@@ -23,7 +23,7 @@ Open [localhost:8000](http://localhost:8000). The [development instructions](REA
 Use [POSCAR-JARVIS-Voyager.yaml](k8s/preview/POSCAR-JARVIS-Voyager.yaml). This small manifest has just a Deployment and a Service. GitHub Actions builds and tests the app from the `codex/materials-workflow` branch and publishes the image as `ghcr.io/dragonwarrior100/poscar-jarvis:workflow-preview`. Kubernetes pulls the image at startup. The YAML contains no app source, build steps, Git credentials or API key values. It stays under Voyager's 128 KB limit.
 
 1. Connect to the ASU VPN. In Voyager, select the Kubernetes project and namespace that hold `materials-project-keys`, `s3-workspace` and, for automatic pre-relaxation, the `gaudi-studio-web` Service.
-2. For four HPUs, [upgrade Studio first](#four-hpus-on-voyager). Confirm the [preview image build](https://github.com/dragonwarrior100/poscar-jarvis/actions/workflows/voyager-preview.yml?query=branch%3Acodex%2Fmaterials-workflow) passed. In **YAML Manifest**, paste the entire JARVIS file including the `---` separator. Use the project's existing registry access or uncomment `imagePullSecrets` and use your existing registry Secret name. Validate and deploy. The Deployment and Service are both named `poscar-jarvis-test`. Both JARVIS preview variants request 4 CPUs and 2 GiB RAM.
+2. For automatic batching or four HPUs, [upgrade Studio first](#four-hpus-on-voyager). Confirm the [preview image build](https://github.com/dragonwarrior100/poscar-jarvis/actions/workflows/voyager-preview.yml?query=branch%3Acodex%2Fmaterials-workflow) passed. In **YAML Manifest**, paste the entire JARVIS file including the `---` separator. Use the project's existing registry access or uncomment `imagePullSecrets` and use your existing registry Secret name. Validate and deploy. The Deployment and Service are both named `poscar-jarvis-test`. Both JARVIS preview variants request 4 CPUs and 2 GiB RAM.
 3. Open the test Service on port **8888** using the private application link. If the portal has no link and you have kubectl access, run the port-forward below and open [localhost:8888](http://localhost:8888). The app has no built-in login. Use an isolated project with restricted network access. Do not expose this Service publicly.
 4. Select **Workflow → Connection checks → Test connections**. Check for **Live results**. **Present** only confirms a Secret value was injected. The next rows test the actual services. **Copy summary** gives the check results without the prompt or credentials.
 5. Leave **Gaudi MLIP** on **Skip** and turn literature review off for the first request. Try “Use Materials Project mp-149 to make a 2×2×2 supercell of bulk silicon. Prepare one VASP relaxation.” Inspect the structure and VASP tab. Turn on literature review and rerun to check the returned references.
@@ -93,7 +93,7 @@ Leave `DEV_MOCK` unset for live operation. Start with a small known parent and *
 The browser keeps up to 50 Builder versions and 40 recent Workflow IDs on this device and site. Use a private browser profile. Saved data includes prompts, structures, settings, seeds and results. Browser storage can be disabled, full or cleared. Save valuable files separately.
 
 - **Download POSCAR** uses the exact displayed structure, even when S3 is down.
-- Workflow saves the last status while you watch. Keep the page open until **Saved in this browser** appears for a finished run. It saves case previews, VASP details and a copy of the ZIP for runs without submitted profiles. Export archives containing scripts yourself. Profile storage remains opt-in.
+- Workflow saves the last status while you watch. Keep the page open until **Saved in this browser** appears for a finished run. It saves case previews and VASP details. It can also save the ZIP, including generated Phoenix drafts, when no user profiles were supplied. Export archives containing uploaded scripts yourself. Profile storage remains opt-in.
 - The browser can fetch 64 small case previews at a time. It saves them in the same groups of eight as earlier releases. Large structures and older servers use the smaller requests.
 - **Reconnecting** means JARVIS is retrying the same run. A generic HTTP 404 can interrupt status checks without establishing whether the job exists. A missing case preview affects only that preview. Use **Check server** to retry immediately.
 - If the server confirms the run is missing, **Saved copy** shows the read-only browser snapshot when available. Check Studio for an active job before starting another. **Use request** opens a draft with the original prompt and seed, with Gaudi off. Reattach any files and supply missing context for a revision.
@@ -126,7 +126,7 @@ JARVIS checks every candidate and parses each generated POSCAR back into a struc
 ### What speeds up other workflows
 
 - For substitutions on a fixed parent, JARVIS can reuse site replacements. It reruns the chemistry checks on every candidate. Within a batch, nearest-neighbor distances can be reused only for exactly matching lattice vectors, periodic boundaries and ordered fractional coordinates.
-- With Gaudi set to **Skip**, JARVIS prepares VASP inputs from the POSCAR it just read back and saves the case once. Each case is ready to inspect as soon as that write finishes.
+- With Gaudi set to **Skip**, JARVIS uses the validated POSCAR directly. When literature review is on, it waits for published methods before preparing the final VASP inputs.
 - For Studio jobs, the original file stays available for recovery. Bulk preflight parses each input once. On import, JARVIS checks the returned geometry, constraints and selection. It reuses the input parse only when the returned POSCAR is identical. Screening groups still come from the original inputs.
 - These changes affect preparation, import and export. They leave the MLIP force target, step count and VASP settings unchanged.
 
@@ -184,11 +184,17 @@ The limits of 2,000 sites per case and 32 MiB of uploaded POSCAR text per run st
 
 ### Four HPUs on Voyager
 
-Let active jobs finish and export the results before replacing either pod. Apply the updated standalone `Gaudi-VASP-Studio-Voyager-Batch.yaml` to `gaudi-studio-web` first. When it is ready, apply the updated JARVIS preview manifest. A restart alone keeps the previous resource requests. Some older Studio versions still reject uploads over 6,000 files.
+Let active jobs finish and export the results before replacing either pod. Apply the updated standalone `Gaudi-VASP-Studio-Voyager-Batch.yaml` to `gaudi-studio-web` first. A restart alone keeps the previous Studio code and resource requests. Once Studio is ready, [refresh the JARVIS preview](#refresh-the-preview) and reload the page. Some older Studio versions still reject uploads over 6,000 files.
 
 Studio reserves four Gaudi HPUs, 12 CPUs and 112 GiB of host RAM on one node, even when idle. Each worker has a three-thread CPU budget. The separate JARVIS preview brings the combined requests to 16 CPUs and 114 GiB. Check allocatable resources and namespace quotas if either pod stays Pending.
 
-JARVIS reads `X-Studio-HPUs` from the Studio session response before submitting. It uses up to four workers, one per HPU, bounded by the input count. An absent or invalid header defaults to one. Studio balances distinct structures by atom count, then merges results before shortlisting. **Batch per HPU** applies to each worker. Watch **Run → Tool activity** for worker progress.
+JARVIS reads `X-Studio-HPUs` from the Studio session response before submitting. It uses up to four workers, one per HPU, bounded by the input count. An absent or invalid header defaults to one. Studio balances distinct structures by atom count, then merges results before shortlisting. Watch **Run → Tool activity** for worker progress.
+
+**Batch per HPU → Auto** starts at up to three structures per worker. Each worker times real relaxation steps separately for each atom count and cell mode. It tests larger and smaller groups, counts useful steps only until each structure converges, and periodically retests nearby sizes. Small runs may finish before there is enough work to compare sizes.
+
+- The worker tries up to 16 structures and 512 atoms together. An individual larger structure runs alone. When peak memory readings are available, it estimates a size with 20% headroom. Otherwise it uses timing and the same size limits. A recoverable out-of-memory error splits the group and lowers the worker's ceiling for that size and cell mode. A failed numerical cross-check stops the job.
+- **Run → Auto batch** shows each worker's recent best size for its latest group and how many splits occurred. The Studio ZIP records per-case batch sizes and a worker summary. Tuning leaves precision, the force target and FIRE step limit unchanged.
+- Use **Manual** to request a fixed batch size. Older Studio deployments without the `X-Studio-Auto-Batch` capability run the fixed size instead. JARVIS flags unconfirmed tuning in the run notes.
 
 To measure throughput, run the same large input set in Studio with **Gaudi chips** set to **1**, then **4**. Keep the model, cell policy, force target, step limit and batch per HPU identical. Compare elapsed time and structures per minute after warm-up. Check convergence, final forces, energies, geometries and shortlist membership by input. One structure uses one HPU. Uneven convergence, startup, transfers and serial processing mean a 4× speedup is not guaranteed.
 
@@ -205,26 +211,38 @@ To measure throughput, run the same large input set in Studio with **Gaudi chips
 - A failed Studio transfer leaves the validated originals available and withholds unverified VASP starts. Nonconverged or chemically flagged cases are held for review. Check for reconstruction and compare representative cases with DFT. MLIP energies are only comparable inside a compatible group. Never rank different compositions by total energy or infer activity from a screening rank.
 - For a completed Studio run, **Settings → VASP settings → Reuse Studio results** reapplies the VASP settings and script profiles to the validated selection without a planner or HPU call. This keeps the original seed and geometries. Use **Revise** for structural changes.
 
-### Two-stage literature review
+### Literature review for VASP
 
-Enable **Literature review** in **Settings**. Follow both stages in **Papers** or read `review.md` in the export.
+New **Workflow** runs search for VASP methods after validating the inputs and before any Studio dispatch. This also works with **Gaudi MLIP → Skip**. Importing results or reusing Studio results can reuse the sources for those inputs. The research agent does not analyze relaxation energies or geometries in this mode. Studio still checks convergence and screens results independently.
 
-1. **Initial review** checks published phases, methods and VASP settings after structure validation and before dispatch. With Gaudi set to **Skip**, only the initial review runs. Importing Studio results or reusing the same inputs can reuse the initial sources.
-2. **After relaxation** measures periodic site motion, cell strain and volume change and lists examples requiring inspection. Connectivity changes and other Studio review cases, duplicates, failures and missing results stay out of energy rankings. The follow-up search requires eligible converged results. It samples up to six group leaders across the request, preferring groups with alternatives. Each comparison requires matching Studio group, family, starting cell, species order, absolute counts and constraints. A single case has no competitor. Inspect the linked cases and check the energy gaps in DFT.
+1. Enable **Literature review**. JARVIS groups independent element sets in pairs for separate searches. A composition sweep over one alloy family shares one study across the grid. Each study searches up to four terms on OpenAlex and the first two on Europe PMC. Ranking selects up to six papers. Available open Europe PMC text works without a key. An optional `OPENALEX_API_KEY` enables up to three additional OpenAlex full-text lookups among the selected papers.
+2. Open **Papers** for reported values, sources and excerpts. Public queries contain formulas, element symbols and fixed terms. Disable literature review for confidential compositions. ASU services receive topic and prompt context and bibliographic text or passages for ranking and summaries. Numeric inputs come from matching source text, never from model prose or a title alone. A search can miss a relevant paper. Service failures can mark the run partial while preserving the inputs.
+3. Select a case and open **VASP**. The source numbers identify values actually used. For each parameter, an exact stoichiometric match takes priority over a chemical family with the same elements. A shared alloy sweep uses family evidence across its endpoints, so a paper about one composition cannot set that composition's cutoff alone. Check the phase, PAW datasets, functional and calculation type against the original paper.
 
-The **VASP** tab links to checks against the staged cutoff, mesh and spin settings. Recommendations are advisory and leave files unchanged. A search failure can mark a run partial while preserving validated inputs and local measurements.
+**User choices take priority.** Leave ENCUT and Δk blank for automatic settings. Conflicting known geometries are excluded. An unknown geometry can inform only the cutoff and electronic tolerance. Among eligible values at the same match level, JARVIS prefers the stricter value. Without a compatible paper it keeps the calculation defaults.
 
-Each stage uses up to four public OpenAlex searches with element symbols, formulas and fixed terms. Disable research for confidential compositions. ASU embeddings use topic context and bibliographic text. The ASU research model receives prompt context and source excerpts, plus selected case measurements and VASP settings for the follow-up. JARVIS omits coordinates and scripts from those case summaries.
+| Parameter | Default | Automatic use of reported values |
+| --- | --- | --- |
+| ENCUT | Larger of 500 eV and 1.3 × maximum supplied batch ENMAX, rounded up | At least this floor and at most 1,500 eV |
+| EDIFF | 10⁻⁶ eV | 10⁻¹⁰ to 10⁻⁶ eV |
+| EDIFFG | −0.03 eV/Å for ionic relaxation | Force magnitude 0.001 to 0.03 eV/Å, written as a negative value |
+| KSPACING | 0.22 Å⁻¹ | 0.05 to 0.22 Å⁻¹ for periodic systems, used to calculate the explicit mesh |
 
-Each stage selects up to six papers and can inspect up to three available open methods texts with an OpenAlex key. Verify cited excerpts in the linked papers. Abstracts may lack settings, title-only hits supply no evidence and the sample can miss parts of a heterogeneous batch.
+JARVIS builds a Γ-centered KPOINTS mesh from the final reciprocal vectors including 2π, with one point along vacuum axes. A reported mesh is for reference only because it depends on the original cell. Automatic geometry uses an 8 Å empty-gap heuristic. Verify porous cells, spin order, dispersion, dipoles, U, SOC and convergence. The starting calculation uses PBE and keeps the cell fixed for ionic relaxation. Set common PAW labels and ENMAX values from the licensed datasets for the entire batch. Missing values are flagged.
+
+For API clients, the new web defaults are `research: true`, `research_mode: "vasp"`, `auto_batch: true` and `settings.generate_submit: true`. Set `settings.spacing_locked: true` to pin the default 0.22 Å⁻¹ explicitly. For compatibility, omitting these new fields from a direct API request retains the legacy advisory review with optional post-relaxation comparisons, manual batching and no generated script.
 
 ## VASP and ASU handoff
 
-The **VASP** tab explains each estimate. Set common PAW labels and ENMAX values from the licensed datasets for the whole batch. The default trial cutoff is the larger of 500 eV and 1.3 times the largest supplied ENMAX rounded up. Missing data is flagged. The default reciprocal spacing is 0.22 Å⁻¹. The Γ-centered mesh uses the full reciprocal vectors, with one point along inferred vacuum axes. Automatic geometry uses an 8 Å empty-gap heuristic. Check porous cells, spin patterns, dispersion, dipoles, U, SOC and convergence against the quantity of interest. Relaxations keep the cell fixed. Literature findings suggest checks and cannot rewrite the decks.
+With no uploaded profiles, **Slurm scripts → Generate Phoenix CPU script** adds an editable `submit.sh` to each selected case. The draft requests 1, 2, 4 or 8 Broadwell nodes based on atom count and estimated workload. It assumes 28 MPI ranks and 64 GiB per node, a 24-hour allocation, Omni-Path and `vasp/oneapi-6.5.1`. Confirm your account, partition, runtime, resources and installed binary against the [ASU Phoenix guidance](https://docs.rc.asu.edu/vasp/). The script checks for required files and earlier outputs. Review it before submission.
 
-Upload your own single-case Slurm scripts with Unix line endings, a shebang and SBATCH directives. Each runs from the case folder. Set inclusive atom, full mesh point, ENCUT and optional relative work bounds using the range you benchmarked. The work estimate scales with atom count, full mesh, estimated plane waves and spin channels. It is not a walltime or memory guarantee. Unset limits are unrestricted. The tightest matching bounds win, with input order breaking ties. Direct `vasp_gam` commands are excluded for multi-point meshes. Leave no ambiguity around wrappers. If nothing matches, the app exports inputs without a script.
+Upload your own single-case Slurm scripts with Unix line endings, a shebang and SBATCH directives. Each runs from the case folder. Set inclusive atom, full mesh point, ENCUT and optional relative work bounds using the range you benchmarked. The work estimate scales with atom count, full mesh, estimated plane waves and spin channels. It is not a walltime or memory guarantee. Unset limits are unrestricted. The tightest matching bounds win, with input order breaking ties. Direct `vasp_gam` commands are excluded for multi-point meshes. Leave no ambiguity around wrappers. Supplying profiles disables the generated fallback. If nothing matches the final settings, the app exports inputs without a script.
 
-The ZIP contains `workflow.json`, `cases.csv`, `review.md`, `studio/`, `all/` with originals and records, and `VASP/` for eligible cases. Each deck has POSCAR, INCAR, KPOINTS, POTCAR.spec and a matching submit.sh when available. No licensed POTCAR bytes leave the cluster.
+In the exported ZIP, use `cases.csv` to locate a case ID.
+
+- `VASP/<id>/` contains the selected POSCAR, INCAR, KPOINTS, POTCAR.spec and a generated or matched submit.sh when enabled and available.
+- `all/<id>/` preserves the original, case record and any `recommendation.json` with settings, reasons, warnings and applied source numbers.
+- `review.md` and `workflow.json` preserve the citations and research results. `studio/` holds the separate MLIP inputs. No licensed POTCAR is included.
 
 Unpack to a clean private directory on the cluster. Use Python 3.10 or later and point `PAW_ROOT` at the directory containing each `<label>/POTCAR`. Set `APPROVED_SCRIPTS` to a separate directory of reviewed .sh, .slurm or .sbatch files. Run the bundled helper from the extraction root.
 
@@ -238,4 +256,4 @@ This verifies the entire batch without writing or submitting. Omit `--trusted` t
 python3 jarvis_stage.py VASP --potentials "$PAW_ROOT" --trusted "$APPROVED_SCRIPTS" --submit
 ```
 
-Submission requires byte-identical approved scripts. The helper records attempts in `.jarvis-sbatch` per folder. If submission is interrupted, check the scheduler receipts before retrying. An earlier submission can succeed even if a later one fails.
+Submission requires byte-identical approved scripts, including generated drafts. Review each distinct script and keep the approved copy outside the extracted directory. If you edit a draft, use the same reviewed bytes in each applicable case and the trusted directory. The helper records attempts in `.jarvis-sbatch` per folder. If submission is interrupted, check the scheduler receipts before retrying. An earlier submission can succeed even if a later one fails.

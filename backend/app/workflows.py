@@ -78,11 +78,14 @@ class Request(Strict):
     cell: Literal["fixed", "bulk"] = "fixed"
     model: Literal["matpes", "omat", "surface", "molecule", "r2scan"] = "matpes"
     research: bool = True
+    # Archived requests used the two-stage review without a mode selector.
+    research_mode: Literal["vasp", "legacy"] = "legacy"
     restage: bool = False
     settings: vasp_prep.Settings = Field(default_factory=vasp_prep.Settings)
     profiles: list[vasp_prep.Profile] = Field(default_factory=list, max_length=32)
     keep: int = Field(default=5, ge=1, le=100)
     batch: int = Field(default=3, ge=1, le=16)
+    auto_batch: bool = False
     fmax: float = Field(default=0.05, ge=0.005, le=1)
 
     @model_validator(mode="after")
@@ -178,8 +181,56 @@ def _queries(
     return list(dict.fromkeys(queries))[:4]
 
 
+def _method_queries(
+    rows: list[dict], plan: Plan, stop: Callable[[], None]
+) -> tuple[list[list[str]], tuple[str, ...]]:
+    """Sample verified chemical systems, never uploaded names, comments or prompts.
+
+    A whole grid can contain hundreds of thousands of formulas. Keep one simple
+    representative per system using the reduced formulas already in the index.
+    """
+    systems: dict[tuple[str, ...], str] = {}
+    for i, row in enumerate(rows):
+        if i % 256 == 0:
+            stop()
+        if formula := row.get("formula"):
+            elements = tuple(sorted(set(re.findall(r"[A-Z][a-z]?", formula))))
+            if elements and (
+                elements not in systems or len(formula) < len(systems[elements])
+            ):
+                systems[elements] = formula
+    by_size = sorted(systems, key=len, reverse=True)
+    common: tuple[str, ...] = ()
+    mixtures = {
+        tuple(
+            sorted(
+                s.grid.elements if s.grid else {e for c in s.compositions for e in c}
+            )
+        )
+        for s in plan.series
+    }
+    # A shared recipe may cover endpoints as well as interior compositions.
+    # Include other elements from the actual material, e.g. an oxide support.
+    sweep = any(s.grid or len(s.compositions) > 1 for s in plan.series)
+    if len(mixtures) == 1 and () not in mixtures and sweep:
+        common = tuple(sorted({e for system in by_size for e in system}))
+    # The first two terms receive open-access full text searches. Give every
+    # independent system a turn there, plus up to two family searches. One
+    # homogeneous alloy sweep shares a single study across all its endpoints.
+    groups = (
+        [by_size] if common else [by_size[i : i + 2] for i in range(0, len(by_size), 2)]
+    )
+    studies = []
+    for group in groups:
+        terms = [" ".join(common) + " alloy VASP"] if len(common) > 1 else []
+        terms.extend(systems[key] + " VASP" for key in group)
+        terms.extend(" ".join(key) + " VASP" for key in group)
+        studies.append(list(dict.fromkeys(t for t in terms if len(t) <= 140))[:4])
+    return studies, common
+
+
 def _merge_evidence(state: dict, evidence: dict) -> str:
-    """Both studies cite from [1]. Keep the same numbering in the UI and export."""
+    """Each study cites from [1]. Keep one source index across the UI and export."""
     papers = list(state["papers"])
     known = {(p["id"], p["summary"]): n for n, p in enumerate(papers, 1)}
     refs = {}
@@ -188,8 +239,22 @@ def _merge_evidence(state: dict, evidence: dict) -> str:
         if key not in known:
             known[key] = len(papers) + 1
             papers.append({**paper, "reference": known[key]})
-        refs[f"[{n}]"] = f"[{known[key]}]"
-    review = re.sub(r"\[\d+\]", lambda m: refs.get(m[0], m[0]), evidence["review"])
+        refs[n] = known[key]
+    review = re.sub(
+        r"\[(\d{1,5})\]",
+        lambda m: f"[{refs.get(int(m[1]), m[1])}]",
+        evidence["review"],
+    )
+    if "settings_evidence" in evidence:
+        # Keep machine-readable citations aligned if a source was deduplicated.
+        records = [
+            {**record, "reference": refs[record["reference"]]}
+            for record in evidence["settings_evidence"]
+            if isinstance(record, dict)
+            and type(record.get("reference")) is int
+            and record["reference"] in refs
+        ]
+        state.setdefault("settings_evidence", []).extend(records)
     queries = list(dict.fromkeys([*state.get("queries", []), *evidence["queries"]]))
     state.update(papers=papers, queries=queries)
     return review
@@ -269,6 +334,8 @@ def _bundle(
             "studio/ is the input for Gaudi Studio. Archive all/ for reproducibility.\n"
             "VASP/ contains selected starting geometries only. A partial, review or failed result may have none.\n"
             "POTCAR.spec lists required PAW labels in order. No licensed potential is included.\n"
+            "See all/<id>/recommendation.json for settings and source numbers in review.md.\n"
+            "Verify any submit.sh draft against local resources, modules and queue policies.\n"
             "Inspect warnings and convergence. On the cluster, run python3 jarvis_stage.py VASP --potentials /path/to/potpaw_PBE --check\n"
             "Remove --check to assemble potentials. Submission also requires --submit --trusted /path/to/approved/scripts\n"
             "Compare MLIP energies only inside one group. DFT verification remains necessary.\n",
@@ -359,6 +426,9 @@ class Campaign:
         self.details: MutableMapping[str, dict] = {}
         self.cases: MutableMapping[str, dict] = {}
         self.staged_count = 0
+        self.applied_count = 0
+        self.generated_count = 0
+        self.methods = request.research and request.research_mode == "vasp"
         self.missing_script = False
         self.missing_enmax = False
         self.partial = False
@@ -468,7 +538,13 @@ class Campaign:
                         else detail["poscar"]
                     )
                     deck = vasp_prep.prepare(
-                        source, self.req.settings, self.req.profiles
+                        source,
+                        self.req.settings,
+                        self.req.profiles,
+                        evidence=self.state.get("settings_evidence")
+                        if self.methods
+                        else None,
+                        series_elements=tuple(self.state.get("series_elements", ())),
                     )
                     if cache is not None and key is not None:
                         cache.clear()  # replicas are consecutive
@@ -482,6 +558,8 @@ class Campaign:
         self.details[cid] = detail
         if detail["stage"]:
             self.staged_count += 1
+            self.applied_count += bool(deck.get("applied"))
+            self.generated_count += bool(deck.get("generated_submit"))
             self.missing_script |= not bool(deck["script"])
             self.missing_enmax |= bool(deck["missing_enmax"])
 
@@ -568,7 +646,7 @@ class Campaign:
         rows: list[dict] = []
         stage = (
             "Building structures and VASP inputs"
-            if req.mode == "off"
+            if req.mode == "off" and not self.methods
             else "Building structures"
         )
         if any(isinstance(s.intent, IntentV2) or s.layers for s in plan.series):
@@ -610,12 +688,12 @@ class Campaign:
                         status="duplicate", selection="same input as " + seen[signature]
                     )
                 else:
-                    if req.mode == "off":
+                    if req.mode == "off" and not self.methods:
                         # The round-trip parse is still in hand. Prepare the
                         # final record now, avoiding a second parse and write.
                         self.update(row, case, verified=verified)
                     else:
-                        # Studio recovery needs the original before submission.
+                        # Hold the original until the paper search or Studio completes.
                         seed_detail = {
                             **case,
                             "original": case["poscar"],
@@ -686,6 +764,8 @@ class Campaign:
             self.state.update(
                 {k: meta["options"][k] for k in self.state["requested_studio"]}
             )
+            self.state["requested_studio"]["auto_batch"] = req.auto_batch
+            self.state["auto_batch"] = meta["options"].get("auto_batch") is True
             self.note(
                 "Studio ZIP imported. Mode, model and force threshold reflect the archived run."
             )
@@ -696,7 +776,15 @@ class Campaign:
                     gaudi.submissions(
                         self.cases,
                         req.model_dump(
-                            include={"mode", "cell", "model", "batch", "fmax", "keep"}
+                            include={
+                                "mode",
+                                "cell",
+                                "model",
+                                "batch",
+                                "fmax",
+                                "keep",
+                                "auto_batch",
+                            }
                         ),
                         self.stop,
                     )
@@ -745,6 +833,7 @@ class Campaign:
                 "Inconsistent Studio batch history. Check the accepted run ID."
             )
         meta = None
+        batches = []
         for number, ids in enumerate(parts, 1):
             self.stop()
             prefix = f"Gaudi · batch {number}/{len(parts)}"
@@ -813,6 +902,13 @@ class Campaign:
                     _save(folder / (cid + ".json"), record)
                 for cid in rows:
                     output[cid] = rows[cid]
+                batches.append(
+                    {
+                        "job": jobs[number - 1],
+                        "workers": info.get("workers"),
+                        "batch_tuning": info.get("batch_tuning", []),
+                    }
+                )
                 del rows, blob
             except Cancelled:
                 raise
@@ -831,7 +927,10 @@ class Campaign:
                 )
                 break
         if meta and output:
-            self.state["studio"] = {**meta, "jobs": list(jobs)}
+            # Per-job telemetry varies across transport parts. Never report
+            # the first worker's tuning as the result of the whole campaign.
+            self.state["studio"] = {**meta, "jobs": list(jobs), "batches": batches}
+            self.state["studio"].pop("batch_tuning", None)
         return output
 
     def _study(self, queries: list[str], summary: dict | None = None) -> str:
@@ -841,7 +940,10 @@ class Campaign:
         try:
             if summary is None:
                 study = RESEARCH.submit(
-                    literature.research, queries, self.req.text, mock=self.state["mock"]
+                    literature.vasp_research if self.methods else literature.research,
+                    queries,
+                    self.req.text,
+                    mock=self.state["mock"],
                 )
             else:
                 study = RESEARCH.submit(
@@ -865,6 +967,8 @@ class Campaign:
             count = len(evidence["papers"])
             ok = bool(count) or self.state["mock"]
             self.partial |= not ok
+            if self.methods and not ok:
+                self.state["pre_research_partial"] = True
             self.activity(
                 tool,
                 "Offline demonstration"
@@ -877,6 +981,8 @@ class Campaign:
             raise
         except Exception:  # noqa: BLE001 - research must not discard a validated deck
             self.partial = True
+            if self.methods:
+                self.state["pre_research_partial"] = True
             self.activity(tool, "Service unavailable", "error")
             message = f"{tool} unavailable. Settings are provisional."
             self.note(message)
@@ -884,28 +990,62 @@ class Campaign:
 
     def pre_research(self, plan: Plan, parent: dict) -> None:
         """Persist methods before dispatch. Only pre-study evidence is reusable."""
+        if parent.get("research_mode", "legacy") != self.req.research_mode:
+            parent = {}
         count = parent.get("pre_paper_count", len(parent.get("papers", [])))
         if count:
             self.state.update(
                 papers=parent["papers"][:count],
                 queries=parent.get("pre_queries", parent.get("queries", [])),
             )
+            if self.methods:
+                if parent.get("pre_research_partial"):
+                    self.partial = True
+                    self.state["pre_research_partial"] = True
+                    self.note(
+                        "Some literature searches were incomplete in the reused review."
+                    )
+                self.state.update(
+                    settings_evidence=parent.get("settings_evidence", []),
+                    series_elements=parent.get("series_elements", []),
+                )
             review = parent.get("pre_review", parent["review"])
             self.note("Reused the initial literature review for these same inputs.")
             self.activity(
                 "Literature review", "Reused published methods for these inputs"
             )
         else:
-            self.activity(
-                "Literature review", "Checking phases and published methods", "running"
+            stage = (
+                "Finding published VASP settings"
+                if self.methods
+                else "Reviewing phases and published methods"
             )
-            self.checkpoint(stage="Reviewing phases and published methods")
-            review = self._study(_queries(self.cases, plan, self.stop))
+            self.activity("Literature review", stage, "running")
+            self.checkpoint(stage=stage)
+            if self.methods:
+                studies, common = _method_queries(self.state["cases"], plan, self.stop)
+                self.state["series_elements"] = list(common)
+                reports = []
+                for number, queries in enumerate(studies, 1):
+                    self.stop()
+                    heading = ""
+                    if len(studies) > 1:
+                        progress = f"{stage} · group {number}/{len(studies)}"
+                        self.activity("Literature review", progress, "running")
+                        self.checkpoint(stage=progress)
+                        heading = "### " + " · ".join(queries) + "\n\n"
+                    reports.append(heading + self._study(queries))
+                review = "\n\n".join(reports)
+            else:
+                review = self._study(_queries(self.cases, plan, self.stop))
+        heading = (
+            "Published VASP settings" if self.methods else "Initial literature review"
+        )
         self.checkpoint(
             pre_review=review,
             pre_paper_count=len(self.state["papers"]),
             pre_queries=self.state.get("queries", []),
-            review="## Initial literature review\n\n" + review,
+            review=f"## {heading}\n\n" + review,
         )
 
     def post_research(self, results: Mapping[str, dict]) -> None:
@@ -1093,6 +1233,8 @@ class Campaign:
                 pre_paper_count=len(self.state.get("papers", [])),
                 post_review="",
             )
+        if self.methods and self.state.get("pre_research_partial"):
+            self.partial = True
         if self.req.research and not self.state.get("papers"):
             if self.state.get("pre_review"):
                 # The study already finished before dispatch. Preserve its
@@ -1121,6 +1263,18 @@ class Campaign:
             self.checkpoint(stage=action)
         try:
             results = self.collect(resume_job)
+            meta = self.state["studio"]
+            if (
+                not imported
+                and self.req.auto_batch
+                and any(
+                    not part.get("batch_tuning") for part in meta.get("batches", [meta])
+                )
+            ):
+                self.note(
+                    "Automatic batch tuning could not be confirmed for every Studio job. "
+                    "Older Studio versions use the fixed batch size."
+                )
             self.activity("Gaudi Studio", f"Read {len(results):,} results")
             return results
         except Cancelled:
@@ -1148,13 +1302,13 @@ class Campaign:
             "Prepare VASP", "Checking inputs and matching Slurm profiles", "running"
         )
         self.state.pop("append_only", None)
-        if advanced:
+        if advanced or self.methods:
             self.checkpoint(stage="Preparing VASP inputs", done=0)
             for i, row in enumerate(self.state["cases"], 1):
                 self.stop()
                 cid = row["id"]
                 if cid in self.cases:
-                    if cid not in results:
+                    if advanced and cid not in results:
                         self.partial = True
                         row.update(status="review", selection="awaiting Studio")
                     else:
@@ -1171,9 +1325,27 @@ class Campaign:
             "ok" if ready else "error",
         )
         self.stop()
-        if self.req.research and advanced and results:
+        if self.methods and ready:
+            self.state["applied_count"] = self.applied_count
+            self.state["review"] += (
+                f"\n\n## Prepared inputs\n\n{self.applied_count:,} of {ready:,} "
+                "VASP starts use a published value. Other settings follow your "
+                "choices and calculation defaults. Check each recommendation "
+                "and test convergence before production runs."
+            )
+        elif (
+            self.req.research
+            and self.req.research_mode == "legacy"
+            and advanced
+            and results
+        ):
             self.post_research(results)
             self.stop()
+        if self.generated_count:
+            self.note(
+                f"{self.generated_count:,} Slurm drafts generated. Verify resources, "
+                "module and partition on the cluster before submission."
+            )
         if self.missing_script:
             self.note(
                 "Some cases have no matching Slurm profile. Add a trusted script and matching bounds."
@@ -1254,6 +1426,7 @@ def _start(req: Request, blob: bytes | None = None) -> dict:
             raise HTTPException(409, "Restaging requires a completed Studio revision")
         for key in ("mode", "cell", "model", "batch", "fmax", "keep", "seed", "text"):
             setattr(req, key, prior[key])
+        req.auto_batch = prior.get("auto_batch", False)
     if req.mode != "off" and not req.restage and not gaudi.service() and blob is None:
         raise HTTPException(
             409, "Configure GAUDI_STUDIO_URL or use off mode and import results."
@@ -1275,6 +1448,7 @@ def _start(req: Request, blob: bytes | None = None) -> dict:
             notes=[],
             cases=[],
             papers=[],
+            settings_evidence=[],
             review="",
             pre_review="",
             post_review="",

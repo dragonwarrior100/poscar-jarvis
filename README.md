@@ -8,7 +8,7 @@ The LLM only interprets your request into a structured intent; deterministic Pyt
 
 ## Iterative materials workflows
 
-Open **Workflow** for single structures, catalyst composition sweeps, uploaded folders, Gaudi pre-relaxation and VASP preparation. The [workflow guide](WORKFLOWS.md) covers deployment, model choices, literature review, scientific checks and Slurm script selection. In mock mode choose **Use example**, then type **use 3 orderings** to revise it.
+Open **Workflow** for single structures, catalyst composition sweeps, uploaded folders, Gaudi pre-relaxation and VASP preparation. New runs can use [cited VASP settings](WORKFLOWS.md#literature-review-for-vasp) and tune the number of structures per HPU in [Gaudi Studio](WORKFLOWS.md#four-hpus-on-voyager). The [export](WORKFLOWS.md#vasp-and-asu-handoff) puts INCAR, KPOINTS, POTCAR.spec and an optional Slurm script beside each selected POSCAR. Review generated Phoenix drafts or supply your own scripts. The web app never submits to Slurm. In mock mode choose **Use example**, then type **use 3 orderings** to revise it.
 
 ## Running locally (development)
 
