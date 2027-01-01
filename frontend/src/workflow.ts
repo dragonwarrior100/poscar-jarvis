@@ -77,13 +77,22 @@ export interface Run extends Options {
   cases: Row[];
   papers: {title: string; url: string; year: number | null; summary: string}[];
   review: string;
+  pre_review?: string;
+  post_review?: string;
+  post_summary?: {
+    converged: number;
+    groups: number;
+    geometry_flags: number;
+    changed_pairs_cases: number;
+    leads: {id: string; formula: string; members: number; runner_up_id?: string | null; runner_up_delta_eV?: number | null}[];
+  };
   question?: string | null;
   seed: number;
   gaudi_id: string | null;
   plan: { series?: object[] } | null;
   mock: boolean;
   queries?: string[];
-  studio?: { options: { model: string; fmax: number; mode: string } };
+  studio?: { workers?: number; options: { model: string; fmax: number; mode: string } };
 }
 export interface Detail {
   build: BuildResult;
@@ -100,7 +109,15 @@ export interface Detail {
     warnings: string[];
   } | null;
   original: string;
-  mlip?: { force?: number; steps?: number; note?: string } | null;
+  mlip?: {
+    force?: number; steps?: number; note?: string;
+    geometry_change?: {
+      max_displacement_A: number;
+      cell_strain_pct: number;
+      volume_change_pct: number;
+      geometry_flag: boolean;
+    };
+  } | null;
 }
 
 const DEFAULTS: Options = {

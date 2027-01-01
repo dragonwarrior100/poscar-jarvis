@@ -14,8 +14,8 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -35,6 +35,7 @@ from app import (
     literature,
     llm,
     material_tools,
+    relaxation_review,
     validate,
     vasp_prep,
     workflow_ai,
@@ -152,10 +153,14 @@ class _CaseIndex(MutableMapping[str, dict]):
         return iter(self.ids)
 
 
-def _queries(cases: Mapping[str, dict], plan: Plan) -> list[str]:
+def _queries(
+    cases: Mapping[str, dict], plan: Plan, stop: Callable[[], None] | None = None
+) -> list[str]:
     """Public search contains only element symbols, formulas and fixed terms."""
     by_system = {}
-    for case in cases.values():
+    for i, case in enumerate(cases.values()):
+        if stop and i % 256 == 0:
+            stop()
         elements = tuple(sorted(set(case["poscar"].splitlines()[5].split())))
         by_system.setdefault(elements, case["formula"])
     queries = []
@@ -171,6 +176,23 @@ def _queries(cases: Mapping[str, dict], plan: Plan) -> list[str]:
     queries.extend(by_system[key] + " density functional theory" for key in systems)
     queries.extend(" ".join(key) + " VASP" for key in systems)
     return list(dict.fromkeys(queries))[:4]
+
+
+def _merge_evidence(state: dict, evidence: dict) -> str:
+    """Both studies cite from [1]. Keep the same numbering in the UI and export."""
+    papers = list(state["papers"])
+    known = {(p["id"], p["summary"]): n for n, p in enumerate(papers, 1)}
+    refs = {}
+    for n, paper in enumerate(evidence["papers"], 1):
+        key = (paper["id"], paper["summary"])
+        if key not in known:
+            known[key] = len(papers) + 1
+            papers.append({**paper, "reference": known[key]})
+        refs[f"[{n}]"] = f"[{known[key]}]"
+    review = re.sub(r"\[\d+\]", lambda m: refs.get(m[0], m[0]), evidence["review"])
+    queries = list(dict.fromkeys([*state.get("queries", []), *evidence["queries"]]))
+    state.update(papers=papers, queries=queries)
+    return review
 
 
 class Cancelled(Exception):
@@ -256,7 +278,8 @@ def _bundle(
             state["review"]
             + "\n\n"
             + "\n".join(
-                f"{n}. {p['title']} ({p.get('year') or 'n.d.'}) {p['url']}"
+                f"[{n}] {p['title']} ({p.get('year') or 'n.d.'}) {p['url']}\n"
+                f"{p['summary']}\n"
                 for n, p in enumerate(state["papers"], 1)
             ),
         )
@@ -811,6 +834,117 @@ class Campaign:
             self.state["studio"] = {**meta, "jobs": list(jobs)}
         return output
 
+    def _study(self, queries: list[str], summary: dict | None = None) -> str:
+        """Wait cancellably. Only this thread can publish a finished study."""
+        tool = "Literature review" if summary is None else "Post-relaxation review"
+        self.stop()
+        try:
+            if summary is None:
+                study = RESEARCH.submit(
+                    literature.research, queries, self.req.text, mock=self.state["mock"]
+                )
+            else:
+                study = RESEARCH.submit(
+                    literature.after_relaxation,
+                    queries,
+                    self.req.text,
+                    summary,
+                    mock=self.state["mock"],
+                )
+            try:
+                while not wait([study], timeout=0.2).done:
+                    self.stop()
+                self.stop()
+            except Cancelled:
+                study.cancel()
+                raise
+            evidence = study.result()
+            for note in evidence["notes"]:
+                self.note(note)
+            review = _merge_evidence(self.state, evidence)
+            count = len(evidence["papers"])
+            ok = bool(count) or self.state["mock"]
+            self.partial |= not ok
+            self.activity(
+                tool,
+                "Offline demonstration"
+                if self.state["mock"]
+                else f"{count} sources retrieved",
+                "ok" if ok else "error",
+            )
+            return review
+        except Cancelled:
+            raise
+        except Exception:  # noqa: BLE001 - research must not discard a validated deck
+            self.partial = True
+            self.activity(tool, "Service unavailable", "error")
+            message = f"{tool} unavailable. Settings are provisional."
+            self.note(message)
+            return message
+
+    def pre_research(self, plan: Plan, parent: dict) -> None:
+        """Persist methods before dispatch. Only pre-study evidence is reusable."""
+        count = parent.get("pre_paper_count", len(parent.get("papers", [])))
+        if count:
+            self.state.update(
+                papers=parent["papers"][:count],
+                queries=parent.get("pre_queries", parent.get("queries", [])),
+            )
+            review = parent.get("pre_review", parent["review"])
+            self.note("Reused the initial literature review for these same inputs.")
+            self.activity(
+                "Literature review", "Reused published methods for these inputs"
+            )
+        else:
+            self.activity(
+                "Literature review", "Checking phases and published methods", "running"
+            )
+            self.checkpoint(stage="Reviewing phases and published methods")
+            review = self._study(_queries(self.cases, plan, self.stop))
+        self.checkpoint(
+            pre_review=review,
+            pre_paper_count=len(self.state["papers"]),
+            pre_queries=self.state.get("queries", []),
+            review="## Initial literature review\n\n" + review,
+        )
+
+    def post_research(self, results: Mapping[str, dict]) -> None:
+        """Compare verified outcomes to evidence without editing prepared files."""
+        tool = "Post-relaxation review"
+        self.activity(tool, "Comparing validated relaxations", "running")
+        self.checkpoint(
+            stage="Comparing validated relaxations", staged=self.staged_count
+        )
+        try:
+            summary = relaxation_review.summarize(
+                self.cases,
+                results,
+                self.state["cases"],
+                details=self.details,
+                stop=self.stop,
+            )
+            measured = relaxation_review.render(summary)
+            self.state["post_summary"] = summary
+            if summary["converged"]:
+                self.activity(
+                    tool, "Checking relaxed structures against papers", "running"
+                )
+                self.checkpoint(stage="Reviewing relaxed structures and VASP settings")
+                study = self._study(self.state.get("pre_queries", []), summary)
+                post = measured + "\n\n" + study
+            else:
+                self.activity(tool, "Skipped search. No verified converged results.")
+                post = measured
+        except Cancelled:
+            raise
+        except Exception:  # noqa: BLE001 - optional diagnostics must not block export
+            self.partial = True
+            post = "Could not compare relaxation results. Inspect the case records."
+            self.activity(tool, post, "error")
+            self.note(post)
+        self.state["post_review"] = post
+        self.state["review"] += "\n\n## Post-relaxation review\n\n" + post
+
     def process(self) -> None:
         req = self.req
         self.stop()
@@ -907,22 +1041,9 @@ class Campaign:
         else:
             self.build(plan)
         self.stop()
-        study = None
-        if req.research and (imported or req.restage) and parent.get("papers"):
-            self.state.update(
-                {k: parent.get(k) for k in ("papers", "review", "queries")}
-            )
-            self.note("Reused the literature review for these same inputs.")
-            self.activity("Literature review", "Reused the saved sources and review")
-        elif req.research:
-            self.activity("Literature review", "Checking published methods", "running")
-            self.checkpoint(stage="Retrieving papers")
-            study = RESEARCH.submit(
-                literature.research,
-                _queries(self.cases, plan),
-                req.text,
-                mock=self.state["mock"],
-            )
+        if req.research:
+            self.pre_research(plan, parent if imported or req.restage else {})
+            self.stop()
         results = {}
         advanced = req.mode != "off" or imported
         if req.restage:
@@ -936,7 +1057,7 @@ class Campaign:
             results = self.studio(imported=imported)
         else:
             self.note("Prepared original geometries without MLIP relaxation.")
-        self.stage(results, advanced=advanced, study=study)
+        self.stage(results, advanced=advanced)
 
     def resume(self, job: str) -> None:
         """Recover only a known submission. Never invoke planners or dispatch again."""
@@ -963,13 +1084,28 @@ class Campaign:
             self.cases[cid] = self.details[cid] = case
         if not self.cases:
             raise ValueError("Missing saved Studio inputs")
-        if self.req.research and not self.state.get("papers"):
-            self.partial = True
-            message = (
-                "Literature review interrupted by restart. Settings are provisional."
+        if self.req.research and "pre_paper_count" not in self.state:
+            # A worker from before the two-stage review may have saved only
+            # the job ID. Mark the source boundary before adding any new work.
+            self.state.update(
+                pre_review=self.state.get("review", ""),
+                pre_queries=self.state.get("queries", []),
+                pre_paper_count=len(self.state.get("papers", [])),
+                post_review="",
             )
-            self.activity("Literature review", message, "error")
-            self.note(message)
+        if self.req.research and not self.state.get("papers"):
+            if self.state.get("pre_review"):
+                # The study already finished before dispatch. Preserve its
+                # outcome even when OpenAlex yielded no usable papers.
+                self.partial |= not self.state["mock"] or any(
+                    e["tool"] == "Literature review" and e["status"] == "error"
+                    for e in self.state["tool_activity"]
+                )
+            else:
+                self.partial = True
+                message = "Literature review interrupted by restart. Settings are provisional."
+                self.activity("Literature review", message, "error")
+                self.note(message)
         self.stage(self.studio(resume_job=job), advanced=True)
 
     def studio(
@@ -1006,7 +1142,6 @@ class Campaign:
         results: Mapping[str, dict],
         *,
         advanced: bool,
-        study: Future | None = None,
     ) -> None:
         files = _studio_files(self.cases, self.req.cell)
         self.activity(
@@ -1035,32 +1170,10 @@ class Campaign:
             else "No starts staged. See run notes and cases.",
             "ok" if ready else "error",
         )
-        if study is not None:
-            self.checkpoint(stage="Reviewing published methods")
-            try:
-                while not study.done():
-                    self.stop()
-                    time.sleep(0.25)
-                evidence = study.result()
-                for note in evidence.pop("notes"):
-                    self.note(note)
-                self.state.update(evidence)
-                n_papers = len(self.state["papers"])
-                self.activity(
-                    "Literature review",
-                    "Offline demonstration"
-                    if self.state["mock"]
-                    else f"{n_papers} sources retrieved",
-                    "ok" if n_papers or self.state["mock"] else "error",
-                )
-            except Cancelled:
-                raise
-            except Exception:  # noqa: BLE001 - literature is an independent optional service
-                self.activity("Literature review", "Service unavailable", "error")
-                self.note("Literature service unavailable. Settings are provisional.")
-            if not self.state["papers"] and not self.state["mock"]:
-                self.partial = True
         self.stop()
+        if self.req.research and advanced and results:
+            self.post_research(results)
+            self.stop()
         if self.missing_script:
             self.note(
                 "Some cases have no matching Slurm profile. Add a trusted script and matching bounds."
@@ -1084,6 +1197,8 @@ class Campaign:
             "stage": (
                 "Studio results unavailable · original inputs saved"
                 if advanced and not results
+                else "1 VASP start prepared"
+                if ready == 1
                 else f"{ready} VASP starts prepared"
             ),
             "tool_activity": [
@@ -1161,6 +1276,8 @@ def _start(req: Request, blob: bytes | None = None) -> dict:
             cases=[],
             papers=[],
             review="",
+            pre_review="",
+            post_review="",
             question=None,
             gaudi_id=None,
             plan=None,

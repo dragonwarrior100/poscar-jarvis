@@ -1,4 +1,4 @@
-"""Client for the existing single-HPU Voyager Studio deployment."""
+"""Client for the single- and multi-HPU Voyager Studio deployments."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import httpx
 import numpy as np
 from pymatgen.core import Structure
 
+from app import relaxation_review
 from app.campaign_structures import checked, flags, parse_poscar
 
 MAX_ZIP = 64 * 1024**2
@@ -148,9 +149,9 @@ def _encode(data: dict) -> bytes:
     ).encode()
 
 
-def _payload(cases: Mapping[str, dict], options: dict) -> bytes:
+def _payload(cases: Mapping[str, dict], options: dict, *, chips: int = 1) -> bytes:
     data = {k: options[k] for k in ("mode", "cell", "model", "batch", "fmax", "keep")}
-    data.update(files=files_for(cases, options["cell"]), steps=1000, chips=1)
+    data.update(files=files_for(cases, options["cell"]), steps=1000, chips=chips)
     return _encode(data)
 
 
@@ -219,20 +220,27 @@ def submissions(
 
 def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> bytes:
     """Submit at most once after acceptance. Never retry an ambiguous POST."""
-    # Serialize once, even when Studio explicitly declines a busy HPU.
-    payload = _payload(cases, options)
-    if len(payload) > MAX_ZIP:
-        raise ValueError("Batch exceeds Studio's 64 MiB upload limit, split the run.")
     with _client() as client:
-        page = _retry_read(
-            lambda: _checked(client.get(""), "session").text, None, notify, stop
+        session = _retry_read(
+            lambda: _checked(client.get(""), "session"), None, notify, stop
         )
+        # Old Studio only accepts one HPU. Negotiate before the first POST so
+        # ambiguous upload failures never require re-submitting a job.
+        count = session.headers.get("X-Studio-HPUs", "1")
+        capacity = int(count) if count in ("2", "3", "4") else 1
+        chips = min(capacity, max(1, len(cases)))
+        page = session.text
         match = re.search(
             r"""const\s+session\s*=\s*["']([a-zA-Z0-9_-]{16,100})["']""", page
         )
         if not match:
             raise ValueError(
                 "Studio session unavailable. Check the private service URL."
+            )
+        payload = _payload(cases, options, chips=chips)
+        if len(payload) > MAX_ZIP:
+            raise ValueError(
+                "Batch exceeds Studio's 64 MiB upload limit, split the run."
             )
         delay = 4
         while True:
@@ -259,7 +267,7 @@ def run(cases: dict[str, dict], options: dict, notify: Notify, stop: Stop) -> by
         job = _checked(response, "upload").json()["id"]
         del payload, response
         _check_job(job)
-        notify("Gaudi · starting", job)
+        notify(f"Gaudi · starting · {chips} HPU" + ("s" if chips != 1 else ""), job)
         return _monitor(client, job, notify, stop, len(cases), options["fmax"])
 
 
@@ -277,6 +285,29 @@ def resume(
         return _monitor(client, job, notify, stop, total, target)
 
 
+def _workers(rows: object) -> str:
+    """Show only bounded numeric telemetry, never text from a remote log."""
+    if not isinstance(rows, list) or not 2 <= len(rows) <= 4:
+        return ""
+    parts = []
+    for rank, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or row.get("worker") != rank:
+            return ""
+        count, total, step = (row.get(k) for k in ("completed", "total", "step"))
+        if type(count) is not int or not 0 <= count <= 10**9:
+            return ""
+        text = f"W{rank} {count}"
+        if type(total) is int and count <= total <= 10**9:
+            text += f"/{total}"
+        if type(step) is int and 0 <= step <= 1000 and count != total:
+            text += f" FIRE {step}"
+            force = row.get("max_force")
+            if type(force) in (int, float) and 0 <= force < 1e6:
+                text += f" ({force:.3g} eV/Å)"
+        parts.append(text)
+    return f"{len(parts)} HPUs · " + " · ".join(parts)
+
+
 def _monitor(
     client: httpx.Client,
     job: str,
@@ -288,7 +319,10 @@ def _monitor(
     path = f"runs/{job}"
 
     def status() -> dict:
-        return _checked(client.get(path), "poll").json()
+        # JARVIS verifies the full report from the ZIP, so avoid sending it twice.
+        return _checked(
+            client.get(path, headers={"X-Studio-Progress": "only"}), "poll"
+        ).json()
 
     def download() -> bytes:
         # Start from byte zero on every attempt, discarding any interrupted stream.
@@ -323,8 +357,11 @@ def _monitor(
             "Loading model",
             "Checking forces against CPU",
             "Relaxing",
+            "Finalizing",
         ):
             parts.append(phase)
+        if workers := _workers(p.get("workers")):
+            parts.append(workers)
         step = p.get("step")
         if type(step) is int and 0 <= step <= 1000:
             parts.append(f"FIRE {step}/1000")
@@ -339,7 +376,7 @@ def _monitor(
 
 def _verify(
     original: str, final: str, cell: str, slab: bool = False
-) -> tuple[list[dict], Structure, np.ndarray]:
+) -> tuple[list[dict], Structure, np.ndarray, Structure]:
     """Check the final structure and keep the parsed original for screening."""
     a = parse_poscar(original)
     b = a if final == original else parse_poscar(final)
@@ -355,7 +392,7 @@ def _verify(
         shift = a.frac_coords - b.frac_coords
         if np.any(np.abs((shift - np.rint(shift))[~free]) > 1e-6):
             raise ValueError("Gaudi changed frozen coordinates")
-    return checked(b, slab=slab), a, free
+    return checked(b, slab=slab), a, free, b
 
 
 def _number(value: object) -> float:
@@ -471,7 +508,7 @@ def read_results(
             case = cases[cid]
             final_bytes = read(folder + "POSCAR")
             final = final_bytes.decode()
-            checks, original, free = _verify(
+            checks, original, free, relaxed = _verify(
                 case["poscar"], final, opts["cell"], case.get("slab", False)
             )
             selection = r["selection"]
@@ -505,6 +542,22 @@ def read_results(
                 "note": str(r.get("notes", ""))[:500],
                 "studio_case": uid,
             }
+            changes = r.get("changed_pairs")
+            if isinstance(changes, list):
+                resolved[cid]["changed_pairs"] = len(changes)
+            # Reuse the verified coordinates. A failed measurement must never
+            # discard a valid relaxation or mark a flagged case as converged.
+            try:
+                resolved[cid]["geometry_change"] = relaxation_review.geometry_change(
+                    original, relaxed
+                )
+            except (
+                ValueError,
+                FloatingPointError,
+                RuntimeError,
+                np.linalg.LinAlgError,
+            ):
+                pass
             if selection == "review":
                 continue
             # Every accepted result still needs its original family.
@@ -553,4 +606,7 @@ def read_results(
         },
         "libraries": plan.get("libraries", {}),
     }
+    workers = opts.get("workers")
+    if type(workers) is int and 1 <= workers <= 4:
+        metadata["workers"] = workers
     return resolved, metadata

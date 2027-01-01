@@ -32,8 +32,8 @@ spec:
             allowPrivilegeEscalation: false
             capabilities: {drop: ["ALL"]}
           resources:
-            requests: {cpu: "250m", memory: "768Mi"}
-            limits: {cpu: "2", memory: "2Gi"}
+            requests: {cpu: "4", memory: "2Gi"}
+            limits: {cpu: "4", memory: "2Gi"}
           env:
             - {name: DEV_MOCK, value: "0"}
             - {name: VOYAGER_BASE_URL, value: "https://openai.rc.asu.edu/v1"}

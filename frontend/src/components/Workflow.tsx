@@ -259,7 +259,7 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
           <span className="text-neutral-200">Literature review</span>
           <input type="checkbox" className="h-4 w-4 accent-cyan-400" checked={o.research} onChange={e => update({research:e.target.checked})}/>
         </label>
-        {o.research && config && !config.mock && <p>OpenAlex searches use elements and formulas. Your prompt stays out of public search queries.</p>}
+        {o.research && config && !config.mock && <p>Review phases and methods first, then compare validated relaxations with papers. Public searches use formulas and elements. Your prompt stays out of public searches.</p>}
         <label className="block">
           <span className="mb-1 block text-neutral-200">Gaudi MLIP</span>
           <select className={control} value={o.mode} disabled={!config?.gaudi}
@@ -286,9 +286,9 @@ function Setup({w, baseFormula}: {w: Workflow; baseFormula?: string}) {
           </select>
           <div className="grid grid-cols-2 gap-2">
             <NumberInput label="Force · eV/Å" min={0.005} max={1} step="any" value={o.fmax} change={fmax => update({fmax})}/>
-            <NumberInput label="Batch size" max={16} value={o.batch} change={batch => update({batch})}/>
+            <NumberInput label="Batch per HPU" max={16} value={o.batch} change={batch => update({batch})}/>
           </div>
-          <p>Relaxation stops at the force target or after 1,000 FIRE steps.</p>
+          <p>Studio uses up to 4 HPUs automatically. Each structure gets up to 1,000 FIRE steps to reach its target.</p>
           {o.mode === 'screen' && <NumberInput label="Keep per comparison group" max={100} value={o.keep} change={keep => update({keep})}/>}
         </>}
       </div>
@@ -448,12 +448,52 @@ export function WorkflowSidebar({w, baseFormula, open}: {
   );
 }
 
-function Papers({run}: {run: Run}) {
+function Papers({run, inspect}: {run: Run; inspect: (id: string) => void}) {
+  const stats = run.post_summary;
+  const leads = stats?.leads ?? [];
+  // The first paragraph holds the local measurements, even if research failed.
+  const [measured, ...advice] = (run.post_review ?? '').split('\n\n');
   return (
     <div className="space-y-4 overflow-y-auto p-4 text-sm leading-relaxed text-neutral-300">
-      <h3 className={small}>Literature review</h3>
-      <p className="whitespace-pre-wrap break-words">{run.review || (run.research
-        ? 'No review available yet.' : 'Literature review was off for this run.')}</p>
+      {run.post_review && <section className="space-y-2">
+        <h3 className={small}>After relaxation</h3>
+        {stats && <div className="space-y-1 font-mono text-xs">
+          <p>Eligible · {stats.converged.toLocaleString()} · Groups · {stats.groups.toLocaleString()}</p>
+          {!!(stats.geometry_flags || stats.changed_pairs_cases) && <p className="text-amber-200">
+            Inspect motion or strain · {stats.geometry_flags}<br/>Excluded for bond changes · {stats.changed_pairs_cases}
+          </p>}
+        </div>}
+        {leads.length > 0 && <div className="space-y-1 rounded border border-neutral-800 bg-neutral-900/50 p-2 text-xs">
+          <p className="mb-2 text-neutral-400">Sampled groups · compare energies within each group only.</p>
+          {leads.map(item => <div key={item.id} className="border-t border-neutral-800 py-1">
+            <button type="button" className={link + ' block w-full break-words py-1 text-left'}
+              onClick={() => inspect(item.id)}>
+              {item.id} · {item.formula} · {item.members > 1 ? 'lowest of ' + item.members : 'single case'} →
+            </button>
+            {item.runner_up_id && item.runner_up_delta_eV != null && <button type="button"
+              className={link + ' block w-full break-words text-left'}
+              onClick={() => inspect(item.runner_up_id!)}>
+              {item.runner_up_id} · +{item.runner_up_delta_eV.toPrecision(3)} eV/cell →
+            </button>}
+          </div>)}
+        </div>}
+        {advice.length > 0 ? <>
+          <details className="space-y-2">
+            <summary className={drawer}>Measurements and screening criteria</summary>
+            <p className="whitespace-pre-wrap break-words text-xs leading-relaxed">{measured}</p>
+          </details>
+          {advice.map((part, i) => <p key={i} className="whitespace-pre-wrap break-words">{part}</p>)}
+        </> : <p className="whitespace-pre-wrap break-words">{measured}</p>}
+      </section>}
+      {run.pre_review ? <details className="space-y-2" open={!run.post_review}>
+        <summary className={drawer}>Initial review · phases and methods</summary>
+        <p className="whitespace-pre-wrap break-words">{run.pre_review}</p>
+      </details> : !run.post_review && <>
+        <h3 className={small}>Literature review</h3>
+        <p className="whitespace-pre-wrap break-words">{run.review || (run.research
+          ? 'No review available yet.' : 'Literature review was off for this run.')}</p>
+      </>}
+      {!!run.papers.length && <h3 className={small}>Sources · {run.papers.length}</h3>}
       {!!run.queries?.length && <details>
         <summary className={drawer}>OpenAlex searches</summary>
         {run.queries.map(q => <p key={q} className="break-words text-xs text-neutral-400">{q}</p>)}
@@ -471,12 +511,16 @@ function Papers({run}: {run: Run}) {
   );
 }
 
-function Deck({w}: {w: Workflow}) {
+function Deck({w, papers}: {w: Workflow; papers: () => void}) {
   const v = w.detail?.vasp;
   if (!v) return <p className="p-4 text-xs leading-relaxed text-neutral-400">No VASP inputs for this case yet. See the run notes for any issues.</p>;
   return (
     <div className="space-y-4 overflow-y-auto p-4 text-xs leading-relaxed text-neutral-300">
       <h3 className={small}>Suggested VASP inputs</h3>
+      {w.run?.post_review && <div className="space-y-1 rounded border border-neutral-800 p-2">
+        <p>Paper comparisons are advisory. Your inputs stay unchanged.</p>
+        <button type="button" className={link} onClick={papers}>Review relaxation and VASP checks →</button>
+      </div>}
       <dl className="grid grid-cols-2 gap-y-1.5 font-mono text-xs">
         <dt>Geometry</dt><dd>{v.geometry}</dd>
         <dt>Full k points</dt><dd>{v.full_kpoints}</dd>
@@ -545,6 +589,7 @@ function ToolActivity({events}: {events: Run['tool_activity']}) {
 
 function Report({w, run}: {w: Workflow; run: Run}) {
   const { current: c, detail } = w;
+  const change = detail?.mlip?.geometry_change;
   const [showPlan, setShowPlan] = useState(false);
   return (
     <div className="space-y-4 overflow-y-auto break-words p-4 text-xs leading-relaxed text-neutral-300">
@@ -555,6 +600,11 @@ function Report({w, run}: {w: Workflow; run: Run}) {
         {c.selection && <p>{selectionLabel(c)}</p>}
         {c.energy_eV != null && <p>MLIP energy · {c.energy_eV.toFixed(5)} eV</p>}
         {detail?.mlip?.force != null && <p>Final force · {detail.mlip.force.toPrecision(4)} eV/Å after {detail.mlip.steps} steps</p>}
+        {change && <>
+          <p>Max displacement · {change.max_displacement_A.toFixed(3)} Å</p>
+          <p>Cell strain · {change.cell_strain_pct.toFixed(2)}% · ΔV {change.volume_change_pct.toFixed(2)}%</p>
+          {change.geometry_flag && <p className="text-amber-200">Inspect the change in geometry before DFT.</p>}
+        </>}
         {detail?.mlip?.note && <p>{detail.mlip.note}</p>}
         {c.group && <p>Group · {c.group}</p>}
         {c.error && <p className="text-rose-300">{c.error}</p>}
@@ -568,6 +618,7 @@ function Report({w, run}: {w: Workflow; run: Run}) {
         <p className="break-all font-mono">{run.id}</p>
         <p>Seed · {run.seed}</p>
         {run.studio && <p>Studio · {run.studio.options.mode} · {run.studio.options.model} · {run.studio.options.fmax} eV/Å</p>}
+        {!!run.studio?.workers && <p>Studio workers · {run.studio.workers}</p>}
         {run.gaudi_id && <p className="break-all">Gaudi · {run.gaudi_id}</p>}
       </div>
       {run.notes.length > 0 && <div className="space-y-2">
@@ -599,11 +650,12 @@ export function WorkflowInspector({w}: {w: Workflow}) {
         <h2 className="font-mono text-[11px] uppercase tracking-[0.25em] text-cyan-400">Run sequence</h2>
         {[
           ['Build & validate', w.inputs.length ? w.inputs.length + (w.inputs.length === 1 ? ' uploaded structure' : ' uploaded structures') : 'Expand your request into individual cases.'],
-          ['Literature', o.research ? 'Review matching papers and inspect the sources.' : 'Skipped'],
+          ['Literature', o.research ? 'Check reported phases, methods and DFT settings.' : 'Skipped'],
           ['Gaudi', o.mode === 'off' ? 'Export Studio inputs for a separate run.' :
             o.mode === 'screen' ? 'Shortlist distinct results within each compatible group.' : 'Pre-relax every candidate.'],
           ['VASP & Slurm', w.profiles.length
             ? 'Match each case against your ' + w.profiles.length + (w.profiles.length === 1 ? ' script profile.' : ' script profiles.') : 'Prepare inputs without a submit script.'],
+          ...(o.research && o.mode !== 'off' ? [['After relaxation', 'Check geometry changes, compare energies within groups and review VASP settings against published methods.']] : []),
         ].map(([title, body], i) => (
           <div className="flex gap-3" key={title}>
             <span className="font-mono text-cyan-400">0{i + 1}</span>
@@ -619,8 +671,8 @@ export function WorkflowInspector({w}: {w: Workflow}) {
         <Tabs items={['Run','Analysis','VASP','Papers']} active={tab} select={setTab} />
         {tab === 'Run' && <Report w={w} run={run} />}
         {tab === 'Analysis' && <AnalysisPanel result={w.detail?.build ?? null} loading={!!w.current && !w.detail && !w.previewError}/>}
-        {tab === 'VASP' && <Deck w={w}/>}
-        {tab === 'Papers' && <Papers run={run}/>}
+        {tab === 'VASP' && <Deck w={w} papers={() => setTab('Papers')}/>}
+        {tab === 'Papers' && <Papers run={run} inspect={id => { w.select(id); setTab('Run'); }}/>}
       </>}
     </aside>
   );
